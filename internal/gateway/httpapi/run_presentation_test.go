@@ -31,11 +31,14 @@ func TestPresentationFollowsDurableParentNotTriggerOrWording(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := (&Server{Control: store}).coordinator()
+	srv := &Server{Control: store}
+	c := srv.coordinator()
 	for _, tc := range []struct{ origin, channel, parent, want string }{
 		{"provider_wait", "session-a", parent.ID, "foreground"},
 		{"resource", "session-a", parent.ID, "foreground"},
 		{"approval", "session-a", parent.ID, "foreground"},
+		{"approval", "session-b", parent.ID, "foreground"},
+		{"clarify", "session-b", parent.ID, "foreground"},
 		{"provider_wait", "session-b", parent.ID, "background"},
 		{"provider_wait", "session-a", "", "background"},
 		{"cron", "session-a", parent.ID, "background"},
@@ -44,6 +47,14 @@ func TestPresentationFollowsDurableParentNotTriggerOrWording(t *testing.T) {
 		child := &control.Run{TenantID: parent.TenantID, PersonID: parent.PersonID, ResumesRunID: tc.parent, Channel: tc.channel}
 		if got := c.runPresentation(ctx, child, api.MessageRequest{Origin: tc.origin, Content: "Any internal wording"}); got != tc.want {
 			t.Fatalf("%+v got %s", tc, got)
+		}
+	}
+	_, closeOrigin := srv.events().subscribe(identity.PersonID, "session-a", "")
+	defer closeOrigin()
+	for _, origin := range []string{"approval", "clarify"} {
+		child := &control.Run{TenantID: parent.TenantID, PersonID: parent.PersonID, ResumesRunID: parent.ID, Channel: "session-b"}
+		if got := c.runPresentation(ctx, child, api.MessageRequest{Origin: origin, Content: "Any internal wording"}); got != "background" {
+			t.Fatalf("attached origin should keep cross-session %s continuation background, got %s", origin, got)
 		}
 	}
 }

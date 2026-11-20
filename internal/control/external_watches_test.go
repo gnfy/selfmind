@@ -592,3 +592,61 @@ func TestExternalWatchFailureStreak(t *testing.T) {
 		t.Fatalf("a healthy check must clear the streak: %+v", stored)
 	}
 }
+
+func TestExternalWatchBackoffRespectsBaseInterval(t *testing.T) {
+	ctx := context.Background()
+	store, identity, task, run := newRecoveryFixture(t)
+	watch, err := store.CreateExternalWatch(ctx, ExternalWatch{
+		TenantID:              identity.TenantID,
+		PersonID:              identity.PersonID,
+		TaskID:                task.ID,
+		RunID:                 run.ID,
+		CWD:                   t.TempDir(),
+		Command:               "check-build",
+		SuccessPattern:        "SUCCEEDED",
+		IntervalSeconds:       120,
+		CommandTimeoutSeconds: 10,
+		TimeoutAt:             time.Now().Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	due, err := store.ListDueExternalWatches(ctx, 10)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due = %+v err=%v", due, err)
+	}
+	if claimed, err := store.ClaimExternalWatch(ctx, due[0]); err != nil || !claimed {
+		t.Fatalf("claim: claimed=%v err=%v", claimed, err)
+	}
+	if err := store.RecordExternalWatchCheck(ctx, watch.TenantID, watch.ID, "IN_PROGRESS", ""); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.GetExternalWatch(ctx, watch.TenantID, watch.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("get watch: %+v err=%v", stored, err)
+	}
+	if stored.CurrentIntervalSeconds != 120 {
+		t.Fatalf("first check interval: got %d, want 120", stored.CurrentIntervalSeconds)
+	}
+	if err := store.RecordExternalWatchCheck(ctx, watch.TenantID, watch.ID, "IN_PROGRESS", ""); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = store.GetExternalWatch(ctx, watch.TenantID, watch.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("get watch: %+v err=%v", stored, err)
+	}
+	if stored.CurrentIntervalSeconds != 240 {
+		t.Fatalf("unchanged output backoff clamped below base interval*2: got %d, want 240", stored.CurrentIntervalSeconds)
+	}
+	if err := store.RecordExternalWatchCheck(ctx, watch.TenantID, watch.ID, "IN_PROGRESS", ""); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = store.GetExternalWatch(ctx, watch.TenantID, watch.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("get watch: %+v err=%v", stored, err)
+	}
+	if stored.CurrentIntervalSeconds != 480 {
+		t.Fatalf("third unchanged check backoff: got %d, want 480", stored.CurrentIntervalSeconds)
+	}
+}
+

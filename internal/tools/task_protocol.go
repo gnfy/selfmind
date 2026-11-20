@@ -69,7 +69,56 @@ func WithRunPlanProjection(ctx context.Context, projection RunPlanProjection) co
 	if ctx == nil || projection == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, planProjectionSinkContextKey{}, projection)
+	ctx = context.WithValue(ctx, planProjectionSinkContextKey{}, projection)
+	return kernel.WithTailPlanStepCompleter(ctx, func(callCtx context.Context, stepID string) (string, error) {
+		stepID = strings.TrimSpace(stepID)
+		if stepID == "" {
+			return "", fmt.Errorf("missing in_progress step_id for tail plan completion")
+		}
+		state := PlanState{
+			Mode:                     "patch",
+			DisallowAcceptanceReview: true,
+			Explanation:              "Completed final in-progress step.",
+			Plan: []PlanStep{{
+				StepID: stepID,
+				Status: "completed",
+			}},
+		}
+		projected, err := projection.Project(callCtx, state)
+		if err != nil {
+			return "", err
+		}
+		if len(projected.AcceptanceReview) > 0 {
+			return "", fmt.Errorf("auto-close requires clean acceptance review")
+		}
+		currentStepID := ""
+		for _, step := range projected.Plan.Plan {
+			if step.Status == "in_progress" {
+				currentStepID = step.StepID
+				break
+			}
+		}
+		kernel.UpdateRunExecutionPlan(callCtx, projected.Version, currentStepID)
+		data, err := json.Marshal(struct {
+			PlanState
+			Changed          bool                       `json:"changed"`
+			PlanVersion      int                        `json:"plan_version,omitempty"`
+			AcceptanceReview []string                   `json:"acceptance_review,omitempty"`
+			WorkUnits        []PlanWorkUnitIdentity     `json:"work_units,omitempty"`
+			ClosureFacts     *verification.ClosureFacts `json:"closure_facts,omitempty"`
+		}{
+			ClosureFacts:     projected.ClosureFacts,
+			PlanState:        projected.Plan,
+			Changed:          projected.Changed,
+			PlanVersion:      projected.Version,
+			WorkUnits:        projected.WorkUnits,
+			AcceptanceReview: projected.AcceptanceReview,
+		})
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	})
 }
 
 func runPlanProjectionFromArgs(args map[string]interface{}) RunPlanProjection {
@@ -94,9 +143,10 @@ type PlanStore struct {
 
 type PlanState struct {
 	// Mode controls input expansion only; every receipt remains a full snapshot.
-	Mode        string     `json:"-"`
-	Explanation string     `json:"explanation,omitempty"`
-	Plan        []PlanStep `json:"plan"`
+	Mode                     string     `json:"-"`
+	DisallowAcceptanceReview bool       `json:"-"`
+	Explanation              string     `json:"explanation,omitempty"`
+	Plan                     []PlanStep `json:"plan"`
 }
 
 type PlanStep struct {
@@ -253,6 +303,10 @@ func (t *PlanTool) Execute(args map[string]interface{}) (string, error) {
 		}
 		switch steps[i].Status {
 		case "pending", "in_progress", "completed", "cancelled":
+		case "":
+			if mode != "patch" || strings.TrimSpace(steps[i].StepID) == "" {
+				return "", fmt.Errorf("plan[%d].status must be pending, in_progress, completed, or cancelled", i)
+			}
 		default:
 			return "", fmt.Errorf("plan[%d].status must be pending, in_progress, completed, or cancelled", i)
 		}

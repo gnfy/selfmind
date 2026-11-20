@@ -623,3 +623,75 @@ func TestContainedExecSkipsSemanticReviewButNothingElseDoes(t *testing.T) {
 		}
 	})
 }
+
+func TestTriageSubjectKeepsCompleteLargeFileActionForEscalation(t *testing.T) {
+	for _, name := range []string{"write_file", "patch"} {
+		payload := strings.Repeat("a", triageMaxSubjectBytes+2048)
+		subject := triageSubject(name, map[string]interface{}{"path": "/workspace/report.md", "content": payload})
+		if !strings.Contains(subject, payload) {
+			t.Fatal("file action was silently summarized")
+		}
+		judge := &fakeJudge{reply: "APPROVE"}
+		v, _, err := triageApproval(context.Background(), judge, name, subject, "review", "")
+		if err == nil || v == TriageApprove || judge.calls != 0 {
+			t.Fatalf("incomplete review was approved: %v %v", v, err)
+		}
+	}
+}
+
+func TestHumanApprovalGrantReusedAcrossSameIntentWithoutJudge(t *testing.T) {
+	resetTriageTelemetryForTest(t)
+	intent := RunIntentSnapshot{
+		RawUserText:        "deploy the staging build",
+		Source:             "direct",
+		ModelAuthorization: true,
+	}
+	judge := &fakeJudge{reply: `{"outcome":"escalate","risk_level":"medium","user_authorization":"low","rationale":"Confirm staging restart."}`}
+	asked := 0
+	cleanup := SetExecutionScope("person-intent-grant", ExecutionScope{
+		TenantID: "tenant-ig", PersonID: "person-ig", TaskID: "task-ig", RunID: "run-ig",
+		WorkspaceRoot: "/workspace/app", ApprovalMode: ApprovalSmart, Grants: newFakeGrantStore(),
+		Judge:          judge,
+		IntentSnapshot: func() RunIntentSnapshot { return intent },
+		Approval: func(ctx context.Context, req ToolApprovalRequest) (ToolApprovalDecision, error) {
+			asked++
+			return ToolApprovalDecision{Approved: true, Scope: "run", ApprovalID: "apr_ig"}, nil
+		},
+	})
+	defer cleanup()
+
+	exec := SmartApprovalMiddleware("")(func(args map[string]interface{}) (string, error) {
+		return "ok", nil
+	})
+	call := func(cmd string) {
+		t.Helper()
+		if _, err := exec(map[string]interface{}{
+			"_tenant_id": "person-intent-grant", "_tool_name": "terminal",
+			"_effective_sandbox_mode": string(SandboxIsolated), "_network_shared": true,
+			"command": cmd,
+		}); err != nil {
+			t.Fatalf("command %q failed: %v", cmd, err)
+		}
+	}
+
+	// First call: judge escalates, human approves with Scope: "run".
+	call("kubectl rollout restart deployment/web -n staging")
+	if judge.calls != 1 || asked != 1 {
+		t.Fatalf("first call: want judge=1 asked=1, got judge=%d asked=%d", judge.calls, asked)
+	}
+
+	// Second call in the same command family and same intent snapshot:
+	// hits the intent-bound human run grant without invoking judge or human again.
+	call("kubectl rollout restart deployment/api -n staging")
+	if judge.calls != 1 || asked != 1 {
+		t.Fatalf("second call with unchanged intent: want judge=1 asked=1, got judge=%d asked=%d", judge.calls, asked)
+	}
+
+	// User steering updates the intent snapshot: the prior intent-bound run grant
+	// no longer bypasses semantic review.
+	intent.RawUserText = "stop restarting staging, only check logs"
+	call("kubectl rollout restart deployment/worker -n staging")
+	if judge.calls != 2 || asked != 2 {
+		t.Fatalf("after intent change: want judge=2 asked=2, got judge=%d asked=%d", judge.calls, asked)
+	}
+}

@@ -136,7 +136,9 @@ out of runtime Skills. Agents without discovery use this fallback:
 - Context follows `control.db -> selector -> TaskRuntimeContext ->
   RuntimeContextBundle -> prompt`. Extend typed, budgeted slices; handlers do not
   append raw rows/event JSON. The work spine keeps slim user/final entries and
-  touched paths; tool intermediates stay in Run events.
+  touched paths; tool intermediates stay in Run events. Same-task follow-ups
+  within the hot window may inject bounded `PriorToolReceipts` from the latest
+  completed Run when no unresolved Run intervenes, without replaying raw chats.
 - Budget project conventions and person memory independently. Repository content
   stays below operator, user, and safety policy. Compaction preserves goals,
   corrections, decisions, unfinished work, and paths; trimming is the fallback.
@@ -157,7 +159,10 @@ out of runtime Skills. Agents without discovery use this fallback:
 - Native tool calling is primary; preserve paired IDs/results. `[TOOL:...]` is
   compatibility only. Normalize schemas at registration/adapters; quarantine
   invalid external tools and fail startup for an invalid active built-in.
-  Distinguish total context capacity from output capacity.
+  Distinguish total context capacity from output capacity. Keep the exposed tool
+  schema stable across ordinary lifecycle calls so prompt caches stay warm;
+  enforce per-run lifecycle caps at admission except when retiring a repeatedly
+  rejected `finish_run`.
 - Main chooses Plans for multi-step or uncertain work; update on meaningful
   progress, not every tool call. Changed-step patches merge into full accepted
   snapshots with runtime version checks. Omission preserves obligations;
@@ -165,8 +170,12 @@ out of runtime Skills. Agents without discovery use this fallback:
 - Combine adjacent bookkeeping atomically. Prefer existing `finish_run` with
   `status`, one `final_response`, and optional `plan_patch`/`assessments` over
   separate final updates or repeated answer generation. No artificial Plan or
-  no-op update is required. Resume may combine explicit validated progress;
-  position and exit codes never determine the next step or completion.
+  no-op update is required. When Main emits a final response after real execution
+  with only a single tail `in_progress` step left (`pending == 0`), the runtime
+  may auto-close that step before completion gates; `.release/` audit record
+  writes do not invalidate prior undeclared verification checks. Resume may
+  combine explicit validated progress; position and exit codes never determine
+  the next step or completion.
 - Done requires resolved obligations and evidence validated against the accepted
   candidate. Bind checks to criterion, target, state, and provenance; preserve
   failures and replacement reasons. Rejected candidates leave durable progress
@@ -215,9 +224,11 @@ out of runtime Skills. Agents without discovery use this fallback:
   or revoked bindings. Unrelated tasks invalidate reuse. Helpers still pass
   normal tool/approval checks; Skills and curation never grant execution authority.
 - Skill evolution follows `docs/skills-architecture.md`, without widening scope
-  or authorizing credentials/network/delete/external/delegated effects. Results
-  keep raw capture, bounded model content, compact user previews, and artifacts
-  for recoverable large output.
+  or authorizing credentials/network/delete/external/delegated effects. Frontier
+  context windows (`>128k`) deliver complete `SKILL.md` bodies (`<= 24 KiB`) on
+  first activation and mark `already_delivered_in_context` on `skill_view` to
+  avoid redundant paging turns. Results keep raw capture, bounded model content,
+  compact user previews, and artifacts for recoverable large output.
 
 ## Verification and Documentation
 

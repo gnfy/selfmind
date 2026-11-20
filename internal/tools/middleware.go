@@ -666,6 +666,9 @@ func SmartApprovalMiddleware(projectRoot string, prechecks ...func(map[string]in
 			isRunGranted := func(key string) bool {
 				return hasScope && scope.runGrants != nil && scope.runGrants.has(key)
 			}
+			isIntentRunGranted := func(key string) bool {
+				return isRunGranted(triageIntentGrantKey(key, scope, intentSnapshot, mode))
+			}
 			switch {
 			case denyForcesHuman:
 			// A current deny outranks full-auto, containment, and every stored
@@ -681,9 +684,21 @@ func SmartApprovalMiddleware(projectRoot string, prechecks ...func(map[string]in
 			case isRunGranted(decisionKey):
 				recordScopeTriage(scope, toolName, decisionKey, TriageOutcomeGrantHit, TriageAssessment{}, 0, nil)
 				return next(args)
+			case !proxyOverride && isIntentRunGranted(patternKey):
+				recordScopeTriage(scope, toolName, patternKey, TriageOutcomeGrantHit, TriageAssessment{}, 0, nil)
+				return next(args)
+			case !proxyOverride && isIntentRunGranted(exactRunKey):
+				recordScopeTriage(scope, toolName, exactRunKey, TriageOutcomeExactRunHit, TriageAssessment{}, 0, nil)
+				return next(args)
+			case !proxyOverride && len(targetKeys) > 0 && allApprovalKeysGranted(targetKeys, isIntentRunGranted):
+				recordScopeTriage(scope, toolName, strings.Join(targetKeys, ","), TriageOutcomeGrantHit, TriageAssessment{}, 0, nil)
+				return next(args)
+			case !proxyOverride && anyApprovalKeyGranted(approvalRuleKeys(ruleCandidates), isIntentRunGranted):
+				recordScopeTriage(scope, toolName, "rule", TriageOutcomeGrantHit, TriageAssessment{}, 0, nil)
+				return next(args)
 			case semanticReview:
 				// Broad grants cannot interpret today's restrictions. Only the exact
-				// decision key above includes the current intent snapshot.
+				// decision key or an intent-bound human grant above includes the current intent snapshot.
 			case isRunGranted(declaredEffectKey):
 				recordScopeTriage(scope, toolName, declaredEffectKey, TriageOutcomeBundleHit, TriageAssessment{}, 0, nil)
 				return next(args)
@@ -725,10 +740,13 @@ func SmartApprovalMiddleware(projectRoot string, prechecks ...func(map[string]in
 						switch {
 						case strings.TrimSpace(grantKey) != "":
 							scope.runGrants.add(grantKey)
+							scope.runGrants.add(triageIntentGrantKey(grantKey, scope, intentSnapshot, mode))
 						case decisionID == "run" && patternKey != "":
 							scope.runGrants.add(patternKey)
+							scope.runGrants.add(triageIntentGrantKey(patternKey, scope, intentSnapshot, mode))
 						case decisionID == "run_exact" && exactRunKey != "":
 							scope.runGrants.add(exactRunKey)
+							scope.runGrants.add(triageIntentGrantKey(exactRunKey, scope, intentSnapshot, mode))
 						}
 					}
 					if len(foreignClaims) > 0 {
@@ -967,8 +985,16 @@ func SmartApprovalMiddleware(projectRoot string, prechecks ...func(map[string]in
 				// surface must not be able to mint an authorization of its own.
 				if scope.Grants != nil || scope.runGrants != nil {
 					grantCtx := contextFromArgs(args)
+					recordIntentRunGrant := func(key string) {
+						if !hostOnce && scope.runGrants != nil {
+							scope.runGrants.add(triageIntentGrantKey(key, scope, intentSnapshot, mode))
+						}
+					}
 					if rule, ok := approvalRuleByKey(ruleCandidates, decision.GrantKey); ok {
 						recordApprovalGrant(grantCtx, scope, decision.Scope, rule.Key, approvalGrantExpiry(decision.Scope, args))
+						if decision.Scope != "" {
+							recordIntentRunGrant(rule.Key)
+						}
 						log.Info("approval rule granted", "kind", rule.Kind, "scope", decision.Scope, "tool", toolName)
 					} else {
 						if strings.TrimSpace(decision.GrantKey) != "" {
@@ -976,8 +1002,12 @@ func SmartApprovalMiddleware(projectRoot string, prechecks ...func(map[string]in
 						}
 						if patternKey != "" {
 							recordApprovalGrant(grantCtx, scope, decision.Scope, patternKey, approvalGrantExpiry(decision.Scope, args))
+							if decision.Scope != "" {
+								recordIntentRunGrant(patternKey)
+							}
 						} else if decision.Scope == "run" && exactRunKey != "" {
 							recordApprovalGrant(grantCtx, scope, "run", exactRunKey, time.Time{})
+							recordIntentRunGrant(exactRunKey)
 						}
 						// A remembered decision on a multi-target write must cover
 						// EVERY target, otherwise the next call re-asks for the
@@ -985,6 +1015,7 @@ func SmartApprovalMiddleware(projectRoot string, prechecks ...func(map[string]in
 						if decision.Scope != "" {
 							for _, key := range targetKeys {
 								recordApprovalGrant(grantCtx, scope, decision.Scope, key, approvalGrantExpiry(decision.Scope, args))
+								recordIntentRunGrant(key)
 							}
 						}
 					}
@@ -1087,10 +1118,11 @@ func approvalDeclaredEffectKey(toolName string, args map[string]interface{}, sco
 
 // approvalResumeFingerprint binds a parked decision to the actual action and
 // stable execution identity without persisting raw command/code/credentials.
-// Run id and snapshot generation are intentionally excluded: a continuation is
-// a new run, while the environment/principal fingerprints prove equivalence.
+// Run id, mutable thread id, and snapshot generation are intentionally excluded:
+// ClaimApprovalResumeAuthorization enforces exact run/resumes_run_id lineage,
+// while environment/principal fingerprints prove equivalence across direct claims.
 func approvalResumeFingerprint(toolName string, args map[string]interface{}, scope ExecutionScope, containment string) string {
-	if strings.TrimSpace(toolName) == "" || strings.TrimSpace(scope.TaskID) == "" {
+	if strings.TrimSpace(toolName) == "" || (strings.TrimSpace(scope.TaskID) == "" && strings.TrimSpace(scope.RunID) == "") {
 		return ""
 	}
 	actualArgs, err := json.Marshal(approvalArgs(args))
@@ -1100,7 +1132,7 @@ func approvalResumeFingerprint(toolName string, args map[string]interface{}, sco
 	material := strings.Join([]string{
 		"v1", strings.ToLower(strings.TrimSpace(toolName)), string(actualArgs),
 		strings.TrimSpace(scope.TenantID), strings.TrimSpace(scope.PersonID),
-		strings.TrimSpace(scope.TaskID), strings.TrimSpace(scope.WorkspaceID),
+		strings.TrimSpace(scope.WorkspaceID),
 		strings.TrimSpace(scope.EnvironmentFingerprint), strings.TrimSpace(scope.PrincipalFingerprint),
 		strings.TrimSpace(scope.CredentialSourceHash), strings.TrimSpace(containment),
 	}, "\x00")

@@ -88,18 +88,22 @@ func (c *RunCoordinator) deliverAsyncResult(ctx context.Context, identity *contr
 	}
 	// Platform-only check: TUI channels are session UUIDs, not "cli".
 	if req.Platform == "cli" {
-		// A terminal has no push surface for a fire-and-forget run, so the
-		// final answer used to vanish (the user only saw the task status flip
-		// and read it as "nothing happened" — observed live with a rejected
-		// approval whose acknowledgment nobody could see). Deliver it to the
-		// person's single preferred IM endpoint — never a fan-out to every
-		// bound account (conversation-layer rule 4). Task/run identity stays in
-		// delivery metadata; a mutable task title must not pollute the answer.
-		accepted = c.deliverToPreferredIMAccepted(ctx, identity, base)
-		if !accepted && base.RunID != "" && c.preferredIMAccount(ctx, identity) == nil {
-			// The atomic finalizer already wrote the result to channel_messages.
-			// For a CLI-only user that transcript is the intended durable target.
+		// If the CLI session still has a live event stream subscriber attached
+		// (e.g. an open TUI window that initiated the run and is receiving
+		// run.finished via /v1/events/stream), the terminal is already the live
+		// delivery surface; do not fan out a duplicate copy to the preferred IM
+		// account. When no session subscriber is attached (fire-and-forget CLI
+		// send or closed terminal), deliver to the person's single preferred IM
+		// endpoint so the final answer does not vanish.
+		if c.srv.events().sessionAttached(identity.PersonID, req.Channel) {
 			accepted = true
+		} else {
+			accepted = c.deliverToPreferredIMAccepted(ctx, identity, base)
+			if !accepted && base.RunID != "" && c.preferredIMAccount(ctx, identity) == nil {
+				// The atomic finalizer already wrote the result to channel_messages.
+				// For a CLI-only user that transcript is the intended durable target.
+				accepted = true
+			}
 		}
 	} else {
 		base.Platform = req.Platform
@@ -282,10 +286,10 @@ func (c *RunCoordinator) aggregateGatewayResponse(ctx context.Context, channel s
 						EventType: "stream", Content: event.Content,
 						Phase: llm.AssistantPhaseFinalAnswer,
 					}
-					if task != nil {
+					if task != nil && !committedTurn(ctx) {
 						c.srv.events().publishAssistant(task, run, channel, fallback)
 					}
-					if observer != nil {
+					if observer != nil && !committedTurn(ctx) {
 						observer(fallback)
 					}
 					summary.Observe(fallback)
@@ -302,10 +306,10 @@ func (c *RunCoordinator) aggregateGatewayResponse(ctx context.Context, channel s
 				}
 				paragraphBreak, keptLen = false, 0
 			}
-			if event.EventType == "stream" && task != nil {
+			if event.EventType == "stream" && task != nil && !committedTurn(ctx) {
 				c.srv.events().publishAssistant(task, run, channel, event)
 			}
-			if observer != nil {
+			if observer != nil && (event.EventType != "stream" || !committedTurn(ctx)) {
 				observer(event)
 			}
 			summary.Observe(event)
@@ -361,10 +365,10 @@ func (c *RunCoordinator) aggregateGatewayResponse(ctx context.Context, channel s
 		// deltas never reached this consumer.
 		if event.Content != "" && !sawStream {
 			streamEvent := llm.StreamEvent{EventType: "stream", Content: event.Content}
-			if task != nil {
+			if task != nil && !committedTurn(ctx) {
 				c.srv.events().publishAssistant(task, run, channel, streamEvent)
 			}
-			if observer != nil {
+			if observer != nil && !committedTurn(ctx) {
 				observer(streamEvent)
 			}
 			finalContent.WriteString(event.Content)
@@ -417,6 +421,11 @@ func (c *RunCoordinator) recordStreamEvent(ctx context.Context, channel string, 
 	// loop iteration would bloat task_events for no recall value.
 	if eventType == "stream" || eventType == "" || eventType == "tool.heartbeat" || eventType == "tool.output" || eventType == "agent.step" {
 		return nil
+	}
+	if eventType == "skill.viewed" {
+		if persisted, _ := event.Payload["persisted"].(bool); persisted {
+			return nil
+		}
 	}
 	payload := map[string]interface{}{}
 	if event.Payload != nil {
@@ -471,10 +480,8 @@ func (c *RunCoordinator) recordStreamEvent(ctx context.Context, channel string, 
 			}
 		}
 	case "run.outcome":
-		if session := completionSession(ctx); session != nil {
-			if _, _, committed := session.CommittedTurn(); committed {
-				return nil
-			}
+		if committedTurn(ctx) {
+			return nil
 		}
 		eventType = "run.outcome"
 	case "agent.steering":
@@ -520,6 +527,14 @@ func (c *RunCoordinator) recordStreamEvent(ctx context.Context, channel string, 
 		Payload:    mustJSON(payload),
 	})
 	return err
+}
+
+func committedTurn(ctx context.Context) bool {
+	if session := completionSession(ctx); session != nil {
+		_, _, committed := session.CommittedTurn()
+		return committed
+	}
+	return false
 }
 
 func workUnitPlanFromPayload(payload map[string]interface{}) []control.WorkUnitPlanInput {

@@ -68,9 +68,12 @@ func (d *Server) tryHandleClarifyAnswer(ctx context.Context, identity *control.I
 		return false, "", nil
 	}
 	if clarifyID = strings.TrimSpace(clarifyID); clarifyID != "" {
-		target, err := d.Control.GetClarifyRequest(ctx, identity.TenantID, clarifyID)
+		target, ambiguous, err := d.resolveClarifyTargetByToken(ctx, identity, clarifyID)
 		if err != nil {
 			return true, "", fmt.Errorf("load clarification reply target: %w", err)
+		}
+		if ambiguous {
+			return true, fmt.Sprintf("Clarification prefix %q matches multiple pending questions; please provide the full clarify_id or use 1: <answer>.", clarifyID), nil
 		}
 		if target == nil || target.PersonID != identity.PersonID || target.Status != "pending" {
 			return true, "That clarification is no longer pending; I did not apply the answer to another question.", nil
@@ -107,7 +110,7 @@ func (d *Server) tryHandleClarifyAnswer(ctx context.Context, identity *control.I
 	now := time.Now()
 	answerable := make(map[string]bool, len(pending))
 	for _, clarify := range pending {
-		if d.clarifyAnswersImplicitly(identity, channel, clarify, now) {
+		if d.clarifyAnswersImplicitly(identity, channel, clarify, now) && !d.clarifyWorkKeyConflicts(ctx, identity.TenantID, clarify, answer) {
 			answerable[clarify.ID] = true
 		}
 	}
@@ -134,19 +137,7 @@ func (d *Server) tryHandleClarifyAnswer(ctx context.Context, identity *control.I
 	if len(pending) > 1 {
 		picked, rest, ok := pickNumberedClarify(answer, pending)
 		if !ok || !answerable[picked.ID] {
-			var sb strings.Builder
-			sb.WriteString("Several questions are waiting. Prefix your answer with the question number (for example \"1: use the staging bucket\"):\n")
-			for i, clarify := range pending {
-				if i >= 5 {
-					break
-				}
-				question := strings.TrimSpace(clarify.Question)
-				if question == "" {
-					question = "(no question text)"
-				}
-				fmt.Fprintf(&sb, "%d. [%s] %s\n", i+1, shortRunID(clarify.RunID), truncate(question, 120))
-			}
-			return true, strings.TrimRight(sb.String(), "\n"), nil
+			return true, clarifyDisambiguationPrompt(pending), nil
 		}
 		target = picked
 		answer = rest
@@ -289,6 +280,26 @@ func (d *Server) clarifyAnswersImplicitly(identity *control.IdentityContext, rep
 	return now.Sub(clarify.CreatedAt) < staleClarifyAfter
 }
 
+// clarifyWorkKeyConflicts reports whether an unnumbered free-text reply names a
+// deterministic work key (such as RUQX-1617) that conflicts with the parked
+// question's work key (such as RUQX-1601), or introduces a new multi-line
+// ticket request against a non-ticket question. Explicit clarify_id replies and
+// "N: answer" prefixes bypass this check.
+func (d *Server) clarifyWorkKeyConflicts(ctx context.Context, tenantID string, clarify control.ClarifyRequest, answer string) bool {
+	incomingKey := uniqueTaskWorkKey(answer)
+	if incomingKey == "" {
+		return false
+	}
+	clarifyKey := uniqueTaskWorkKey(clarify.Question)
+	if clarifyKey == "" && d != nil && d.Control != nil {
+		clarifyKey = d.Control.RunWorkKey(ctx, tenantID, clarify.RunID)
+	}
+	if clarifyKey != "" {
+		return !strings.EqualFold(incomingKey, clarifyKey)
+	}
+	return strings.Contains(answer, "\n") || len([]rune(answer)) > 48
+}
+
 // pickNumberedClarify parses the "N: answer" disambiguation prefix. It accepts
 // ASCII and CJK colons and periods or a space after N, and requires N to name
 // one of the listed pending questions; anything else is not a pick.
@@ -321,4 +332,145 @@ func pickClarifyNumber(answer string, pending []control.ClarifyRequest, separato
 		}
 	}
 	return control.ClarifyRequest{}, "", false
+}
+
+func (d *Server) listSortedPendingClarifyRequests(ctx context.Context, identity *control.IdentityContext) ([]control.ClarifyRequest, error) {
+	if d == nil || d.Control == nil || identity == nil {
+		return nil, nil
+	}
+	pending, err := d.Control.ListClarifyRequests(ctx, identity.TenantID, identity.PersonID, "pending", 100)
+	if err != nil {
+		return nil, err
+	}
+	sort.SliceStable(pending, func(i, j int) bool {
+		if pending[i].CreatedAt.Equal(pending[j].CreatedAt) {
+			return pending[i].ID < pending[j].ID
+		}
+		return pending[i].CreatedAt.Before(pending[j].CreatedAt)
+	})
+	return pending, nil
+}
+
+// resolveClarifyTargetByToken resolves an exact clarify_id, a unique clarify_id
+// prefix (>= 8 chars), or a 1-based ordinal ("1", "2") against pending
+// clarifications for the person.
+func (d *Server) resolveClarifyTargetByToken(ctx context.Context, identity *control.IdentityContext, token string) (*control.ClarifyRequest, bool, error) {
+	token = strings.TrimSpace(token)
+	if token == "" || d == nil || d.Control == nil || identity == nil {
+		return nil, false, nil
+	}
+	if exact, err := d.Control.GetClarifyRequest(ctx, identity.TenantID, token); err != nil {
+		return nil, false, err
+	} else if exact != nil {
+		return exact, false, nil
+	}
+	pending, err := d.listSortedPendingClarifyRequests(ctx, identity)
+	if err != nil || len(pending) == 0 {
+		return nil, false, err
+	}
+	if idx := parsePositiveClarifyOrdinal(token); idx >= 1 && idx <= len(pending) {
+		picked := pending[idx-1]
+		return &picked, false, nil
+	}
+	lowerToken := strings.ToLower(token)
+	if isClarifyIDToken(lowerToken) && len(lowerToken) >= 8 {
+		var matches []control.ClarifyRequest
+		for _, item := range pending {
+			if strings.HasPrefix(strings.ToLower(item.ID), lowerToken) {
+				matches = append(matches, item)
+			}
+		}
+		if len(matches) == 1 {
+			picked := matches[0]
+			return &picked, false, nil
+		}
+		if len(matches) > 1 {
+			return nil, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func isClarifyIDToken(token string) bool {
+	lower := strings.ToLower(strings.TrimSpace(token))
+	return strings.HasPrefix(lower, "clr_") || strings.HasPrefix(lower, "clarify_")
+}
+
+func parsePositiveClarifyOrdinal(token string) int {
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > 2 {
+		return 0
+	}
+	idx := 0
+	for _, r := range token {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		idx = idx*10 + int(r-'0')
+	}
+	return idx
+}
+
+func (d *Server) handleAnswerCommand(ctx context.Context, identity *control.IdentityContext, trimmed, channel string) (string, error) {
+	rest := strings.TrimSpace(trimmed[len("/answer"):])
+	if rest == "" {
+		return "Usage: /answer <clarify_id> <answer>  (or /answer <answer> when only 1 question is pending)", nil
+	}
+	parts := strings.Fields(rest)
+	first := parts[0]
+	if isClarifyIDToken(first) {
+		if len(parts) < 2 {
+			return "Usage: /answer <clarify_id> <answer>", nil
+		}
+		answer := strings.TrimSpace(rest[len(first):])
+		if answer == "" {
+			return "Usage: /answer <clarify_id> <answer>", nil
+		}
+		_, reply, err := d.tryHandleClarifyAnswer(ctx, identity, first, answer, channel)
+		return reply, err
+	}
+	pending, err := d.listSortedPendingClarifyRequests(ctx, identity)
+	if err != nil {
+		return "", fmt.Errorf("list pending clarifications: %w", err)
+	}
+	switch len(pending) {
+	case 0:
+		return "There is no pending clarification question right now.", nil
+	case 1:
+		target := pending[0]
+		answer := rest
+		if picked, stripped, ok := pickClarifyNumber(rest, pending, ":", "：", ".", "。"); ok {
+			target = picked
+			answer = stripped
+		}
+		if _, err := d.answerClarifyTarget(ctx, identity, &target, answer, channel); err != nil {
+			return clarifyAnswerFailure(err), nil
+		}
+		return clarifyAnswerAck(target, channel, time.Now()), nil
+	default:
+		picked, stripped, ok := pickNumberedClarify(rest, pending)
+		if !ok {
+			return clarifyDisambiguationPrompt(pending), nil
+		}
+		if _, err := d.answerClarifyTarget(ctx, identity, &picked, stripped, channel); err != nil {
+			return clarifyAnswerFailure(err), nil
+		}
+		return clarifyAnswerAck(picked, channel, time.Now()), nil
+	}
+}
+
+func clarifyDisambiguationPrompt(pending []control.ClarifyRequest) string {
+	var sb strings.Builder
+	sb.WriteString("Several questions are waiting. Prefix your answer with the question number (for example \"1: use the staging bucket\"):\n")
+	for i, clarify := range pending {
+		if i >= 5 {
+			break
+		}
+		question := strings.TrimSpace(clarify.Question)
+		if question == "" {
+			question = "(no question text)"
+		}
+		fmt.Fprintf(&sb, "%d. [%s] %s\n", i+1, shortRunID(clarify.RunID), truncate(question, 120))
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }

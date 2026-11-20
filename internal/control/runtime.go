@@ -693,6 +693,40 @@ func (s *Store) MarkDeliverySuperseded(ctx context.Context, id, reason string) e
 	return err
 }
 
+// HasNewerRunOnChannel reports whether the person has started a newer Run on
+// the same channel after the given delivery's Run and timestamp.
+func (s *Store) HasNewerRunOnChannel(ctx context.Context, tenantID, personID, channel, runID string, since time.Time) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, fmt.Errorf("control store is unavailable")
+	}
+	tenantID = normalizeTenant(tenantID)
+	personID = strings.TrimSpace(personID)
+	channel = strings.TrimSpace(channel)
+	runID = strings.TrimSpace(runID)
+	if personID == "" || channel == "" || runID == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM runs r
+		 WHERE r.tenant_id = ? AND r.person_id = ? AND COALESCE(r.channel, '') = ? AND r.id != ?
+		   AND r.started_at >= ?
+		   AND (
+		     NOT EXISTS (SELECT 1 FROM runs src WHERE src.tenant_id = r.tenant_id AND src.id = ?)
+		     OR r.rowid > (SELECT src.rowid FROM runs src WHERE src.tenant_id = r.tenant_id AND src.id = ?)
+		   )
+		 LIMIT 1`,
+		tenantID, personID, channel, runID, since.Unix(), runID, runID,
+	).Scan(&exists)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
 // MarkDeliverySentUnconfirmed records an accepted or uncertain send whose
 // receipt is not confirmed. It is terminal for blind retries and distinct
 // from 'sent' so the attach digest can list possibly-missed notifications.

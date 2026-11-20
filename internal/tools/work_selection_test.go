@@ -320,3 +320,42 @@ func TestWorkSelectParkedClarificationRequiresAnswerAndResolvesOption(t *testing
 		t.Fatalf("work.selection payload = %s, want clarify_id and resolved answer", raw)
 	}
 }
+
+func TestWorkSelectAndInspectRejectCrossTicketResume(t *testing.T) {
+	ctx := context.Background()
+	store, err := control.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	person, _ := store.ResolveOrCreateAccount(ctx, "default", "weixin", "alice", "Alice")
+	oldTask, _ := store.CreateTask(ctx, control.TaskCreate{TenantID: person.TenantID, PersonID: person.PersonID, Title: "RUQX-1601", Channel: "wx"})
+	oldRun, _ := store.StartRun(ctx, oldTask, "wx", "处理工单 RUQX-1601")
+	_ = store.FinishRun(ctx, person.TenantID, oldRun.ID, "interrupted")
+
+	newTask, _ := store.CreateTask(ctx, control.TaskCreate{TenantID: person.TenantID, PersonID: person.PersonID, Title: "RUQX-1617", Channel: "wx"})
+	newRun, _ := store.StartRun(ctx, newTask, "wx", "处理工单 RUQX-1617")
+	scope := kernel.ToolInvocationScope{
+		ControlTenantID: person.TenantID, PersonID: person.PersonID,
+		TaskID: newTask.ID, RunID: newRun.ID, ExecutionLane: "main",
+	}
+
+	selectTool := NewWorkSelectTool(store)
+	if _, err := selectTool.Execute(map[string]interface{}{
+		"action": "resume", "run_id": oldRun.ID, "_invocation_scope": scope,
+	}); err == nil || !strings.Contains(err.Error(), "RUQX-1601") || !strings.Contains(err.Error(), "RUQX-1617") {
+		t.Fatalf("cross-ticket resume err = %v, want work_key_mismatch mentioning both tickets", err)
+	}
+
+	inspectTool := NewWorkInspectTool(store)
+	inspected, err := inspectTool.Execute(map[string]interface{}{
+		"run_id": oldRun.ID, "_invocation_scope": scope,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(inspected, "do NOT call work_select with action resume") {
+		t.Fatalf("work_inspect notice did not warn against cross-ticket resume: %s", inspected)
+	}
+}

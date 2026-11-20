@@ -103,3 +103,27 @@ func TestSupersededStalePlanStepCheckDoesNotPoisonLaterFreshPass(t *testing.T) {
 		t.Fatalf("expected no blockers after fresh pass on same step, got %s", blockers)
 	}
 }
+
+func TestSucceededPlanlessBoundRetrySupersedesEarlierFailedAttemptWithSameObligation(t *testing.T) {
+	failed := Check{
+		ToolCallID: "toolcall-40-0",
+		Command:    "python3 -c 'check'",
+		CWD:        "/workspace",
+		Status:     "failed",
+		StartedAt:  10,
+		FinishedAt: 20,
+		Binding:    &Binding{Version: 1, Criterion: "All three files contain required fields", Target: "/workspace/doc1.md"},
+	}
+	passed := Check{
+		ToolCallID: "toolcall-42-0",
+		Command:    "python3 -c 'fixed check'",
+		CWD:        "/workspace",
+		Status:     "succeeded",
+		StartedAt:  30,
+		FinishedAt: 40,
+		Binding:    &Binding{Version: 1, Criterion: "All three files contain required fields", Target: "/workspace/doc1.md"},
+	}
+	if got, _ := State(0, []Check{failed, passed}); got != "passed" {
+		t.Fatalf("expected planless retry with identical obligation to pass, got %s", got)
+	}
+}

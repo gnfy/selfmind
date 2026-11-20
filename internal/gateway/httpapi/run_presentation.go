@@ -25,7 +25,9 @@ func (c *RunCoordinator) runPresentation(ctx context.Context, run *control.Run, 
 			return "background"
 		}
 		parent, err := c.srv.Control.GetRun(ctx, run.TenantID, run.ResumesRunID)
-		if err != nil || parent == nil || parent.PersonID != run.PersonID || parent.Channel != run.Channel {
+		sameOrAdoptedChannel := parent != nil && (parent.Channel == run.Channel ||
+			((origin == runOriginApproval || origin == "clarify") && c.srv != nil && !c.srv.events().sessionAttached(run.PersonID, parent.Channel)))
+		if err != nil || parent == nil || parent.PersonID != run.PersonID || !sameOrAdoptedChannel {
 			return "background"
 		}
 		payload, err := c.srv.Control.RunStartedPayload(ctx, parent.TenantID, parent.PersonID, parent.ID)

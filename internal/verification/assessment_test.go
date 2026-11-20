@@ -266,14 +266,18 @@ func TestUnusableObservationCausesAreTypedAndBounded(t *testing.T) {
 	}
 }
 
-func TestSinglePathTargetInfersLocalDependencyAndMultiCheckSupersession(t *testing.T) {
-	// 1. Single-path Target with "/" infers LocalDependencies=[Target] when LocalDependencies==nil.
+func TestDeclaredPathInputAndMultiCheckSupersession(t *testing.T) {
+	// Target identifies the checked result; only declared inputs narrow invalidation.
 	checkPathTarget := observedAssessmentCheck("check-plan-json", "step-2", "cicd/.release/RUQX-1434-plan.json", 0)
 	checkPathTarget.StartedAt = 10
 	checkPathTarget.FinishedAt = 11
 
-	// Mutation to unrelated file /workspace/docs/report.md at t=20 must NOT mark checkPathTarget stale.
 	mutations := []Mutation{{Path: "/workspace/docs/report.md", FinishedAt: 20}}
+	if rel := RelevantMutationAt(checkPathTarget, mutations); rel != 20 {
+		t.Fatalf("undeclared inputs were narrowed by target: %d", rel)
+	}
+	declared := []string{"/workspace/cicd/.release/RUQX-1434-plan.json"}
+	checkPathTarget.Binding.LocalDependencies = &declared
 	if rel := RelevantMutationAt(checkPathTarget, mutations); rel != 0 {
 		t.Fatalf("expected single-path target check to ignore unrelated file mutation, got RelevantMutationAt=%d", rel)
 	}
@@ -349,5 +353,31 @@ func TestCrossStepNotMetAssessmentCitingCompletedStepEvidenceDoesNotCollide(t *t
 	}
 	if p.State != "not_met" || len(p.Blockers) == 0 {
 		t.Fatalf("expected not_met projection with blocker for step-4, got %+v", p)
+	}
+}
+
+func TestOverlappingSameStepAssessmentsCoalesceEvidenceRefs(t *testing.T) {
+	c1 := observedAssessmentCheck("check-1", "step-1", "target-a", 0)
+	c2 := observedAssessmentCheck("check-2", "step-1", "target-a", 0)
+	deps := []string{"/workspace/other"}
+	c2.Binding.LocalDependencies = &deps
+	requirements := map[string]AssessmentRequirement{
+		"step-1": {Criterion: "value is ready", PositiveRequired: true},
+	}
+	p, err := ProjectAssessments(
+		"run",
+		[]Assessment{
+			{StepID: "step-1", Result: "met", EvidenceRefs: []string{"check-1"}, Reason: "First check passed."},
+			{StepID: "step-1", Result: "met", EvidenceRefs: []string{"check-1", "check-2"}, Reason: "Both checks passed."},
+		},
+		[]Check{c1, c2},
+		nil,
+		requirements,
+	)
+	if err != nil {
+		t.Fatalf("expected overlapping same-step met assessments to coalesce, got: %v", err)
+	}
+	if len(p.Conditions) != 1 || len(p.Conditions[0].EvidenceRefs) != 2 {
+		t.Fatalf("expected 1 coalesced condition with 2 evidence refs, got %+v", p.Conditions)
 	}
 }

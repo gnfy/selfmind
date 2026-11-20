@@ -444,6 +444,9 @@ func (d *Server) tryHandleControlCommand(ctx context.Context, identity *control.
 		return true, d.respondApprovalCommand(ctx, identity, strings.TrimSpace(trimmed[len("/approve"):]), "approved", req.Channel), nil, nil
 	case lower == "/reject" || strings.HasPrefix(lower, "/reject "):
 		return true, d.respondApprovalCommand(ctx, identity, strings.TrimSpace(trimmed[len("/reject"):]), "rejected", req.Channel), nil, nil
+	case lower == "/answer" || strings.HasPrefix(lower, "/answer "):
+		reply, err := d.handleAnswerCommand(ctx, identity, trimmed, req.Channel)
+		return true, reply, nil, err
 	case lower == "/events":
 		task, err := d.Control.CurrentTask(ctx, identity.TenantID, identity.PersonID)
 		if err != nil {

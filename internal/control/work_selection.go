@@ -37,6 +37,9 @@ func (s *Store) EnqueueSelectedContinuation(ctx context.Context, tenantID, perso
 	if parent == nil || parent.PersonID != personID {
 		return nil, fmt.Errorf("continuation parent is unavailable for the current person")
 	}
+	if srcKey, dstKey, conflict := s.CheckContinuationWorkKeyConflict(ctx, tenantID, sourceRunID, resumesRunID); conflict {
+		return nil, fmt.Errorf("%w: current run targets %s while continuation target %s belongs to %s", ErrWorkKeyMismatch, srcKey, resumesRunID, dstKey)
+	}
 	candidates, err := s.ListUnresolvedRuns(ctx, tenantID, personID, parent.TaskID, 20)
 	if err != nil {
 		return nil, err
@@ -76,6 +79,9 @@ func (s *Store) EnqueueSelectedContinuation(ctx context.Context, tenantID, perso
 		if answerChannel == "" {
 			answerChannel = q.Channel
 		}
+		// Clarification resume inherits the parked run's admission snapshot
+		// rather than carrying the interaction turn's admission snapshot.
+		q.Admission = AdmissionSnapshot{}
 		_, queued, err := s.AnswerClarifyRequestWithResume(ctx, tenantID, personID, clarifyID, q.Content, answerChannel, q)
 		return queued, err
 	}

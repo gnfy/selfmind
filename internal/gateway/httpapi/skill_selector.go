@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 
@@ -10,6 +12,9 @@ import (
 	"selfmind/internal/platform/log"
 	"selfmind/internal/tools"
 )
+
+var errExplicitSkillUnavailable = errors.New("explicit Skill package is unavailable or changed")
+var errSkillSelectionRead = errors.New("frozen Skill selection could not be read")
 
 func (c *RunCoordinator) selectSkillRuntimeContext(ctx context.Context, identity *control.IdentityContext, task *control.Task, run *control.Run, attach taskAttach, userInput string) kernel.SkillRuntimeContext {
 	if c == nil || c.srv == nil || c.srv.Control == nil || identity == nil || task == nil || run == nil {
@@ -46,6 +51,14 @@ func (c *RunCoordinator) selectSkillRuntimeContext(ctx context.Context, identity
 			// for the same work unit and blur failure attribution.
 			return kernel.SkillRuntimeContext{}
 		}
+		if resumesRunID := firstNonEmpty(run.ResumesRunID, attach.resumesRunID); resumesRunID != "" {
+			if active, handled := c.resolveInheritedSkill(ctx, identity, task, run, resumesRunID, scope, args); handled {
+				if active != nil {
+					return kernel.SkillRuntimeContext{Active: active}
+				}
+				return kernel.SkillRuntimeContext{}
+			}
+		}
 	}
 
 	candidates, _, _, ok := c.prepareSkillCandidateSnapshot(ctx, identity, run.ID, run.WorkUnitID, userInput, scope, args)
@@ -75,10 +88,7 @@ func (c *RunCoordinator) prepareSkillCandidateSnapshot(ctx context.Context, iden
 	if err != nil {
 		return nil, "", kernel.SkillCatalogRenderReport{}, false
 	}
-	budget := kernel.DefaultRuntimeContextBudget()
-	if c.srv.Gateway != nil {
-		budget = c.srv.Gateway.RuntimeContextBudget()
-	}
+	budget := c.runtimeContextBudget(ctx)
 	candidates := make([]kernel.SkillCandidateContext, 0, len(infos))
 	inputs := make([]control.IssueSkillCandidateRefInput, 0, len(infos))
 	for _, info := range infos {
@@ -188,10 +198,7 @@ func (c *RunCoordinator) resolveBoundSkill(ctx context.Context, identity *contro
 		})
 		return nil, false
 	}
-	budget := kernel.DefaultRuntimeContextBudget()
-	if c.srv.Gateway != nil {
-		budget = c.srv.Gateway.RuntimeContextBudget()
-	}
+	budget := c.runtimeContextBudget(ctx)
 	activated, err := tools.ActivateSkillPackage(ctx, c.srv.Control, pack, tools.ActivateSkillPackageInput{
 		IdentityTenantID: identity.TenantID, ControlTenantID: binding.ControlTenantID,
 		PersonID: identity.PersonID, WorkspaceID: run.WorkspaceID, RunID: run.ID,
@@ -219,6 +226,101 @@ func (c *RunCoordinator) resolveBoundSkill(ctx context.Context, identity *contro
 		IdempotencyKey: "skill-activation:" + activation.ID,
 	})
 	return activated.Context, true
+}
+
+func (c *RunCoordinator) resolveInheritedSkill(ctx context.Context, identity *control.IdentityContext, task *control.Task, run *control.Run, resumesRunID string, scope kernel.ToolInvocationScope, args map[string]interface{}) (*kernel.ActiveSkillContext, bool) {
+	parentAct, err := c.srv.Control.LatestInheritableSkillActivation(ctx, identity.TenantID, resumesRunID)
+	if err != nil {
+		log.Warn("parent skill activation lookup failed", "run_id", run.ID, "resumes_run_id", resumesRunID, "error", err)
+		return nil, false
+	}
+	if parentAct == nil {
+		return nil, false
+	}
+	guard, err := c.srv.Control.MatchSkillFailureGuardForWorkUnit(ctx, identity.TenantID, parentAct.SkillKey, parentAct.VersionHash, run.ID, run.WorkUnitID)
+	if err != nil {
+		return nil, true
+	}
+	if guard != nil {
+		occurrences, recordErr := c.srv.Control.RecordSkillFailureGuardMatch(ctx, *guard)
+		if recordErr != nil {
+			log.Warn("skill failure guard match record failed", "task_id", task.ID, "error", recordErr)
+		}
+		withdrawn, withdrawErr := c.srv.Control.WithdrawCohortSkillVersionOnRepeatedFailure(ctx, identity.TenantID, parentAct.SkillKey, parentAct.VersionHash, occurrences)
+		if withdrawErr != nil {
+			log.Warn("skill cohort version withdrawal failed", "task_id", task.ID, "error", withdrawErr)
+		}
+		action := "ordinary_planning_without_skill"
+		if withdrawn {
+			action = "version_withdrawn_after_repeated_failure"
+		}
+		_, _ = c.srv.Control.AppendEvent(ctx, control.Event{
+			TaskID: task.ID, RunID: run.ID, Type: "skill.guard.matched", Visibility: "task", Channel: run.Channel,
+			Payload: mustJSON(map[string]interface{}{
+				"skill_key": parentAct.SkillKey, "name": parentAct.SkillName, "version_hash": parentAct.VersionHash,
+				"failure_signature": guard.FailureSignature, "failed_step_id": guard.FailedStepID,
+				"error_category": guard.ErrorCategory, "occurrence_count": occurrences,
+				"action": action,
+			}),
+			IdempotencyKey: "skill-guard-match:" + run.ID + ":" + guard.FailureSignature,
+		})
+		return nil, true
+	}
+	activation, err := c.srv.Control.InheritParentSkillActivation(ctx, identity.TenantID, run.ID, resumesRunID)
+	if err != nil || activation == nil {
+		return nil, true
+	}
+	body := activation.DeliveredMain
+	if version, vErr := c.srv.Control.GetSkillVersion(ctx, activation.ControlTenantID, activation.SkillKey, activation.VersionHash); vErr == nil && version != nil && strings.TrimSpace(version.ContentBody) != "" {
+		body = version.ContentBody
+	}
+	var activeFiles []string
+	if strings.TrimSpace(activation.ResourceManifestJSON) != "" {
+		var manifest []tools.SkillResourceManifestEntry
+		if json.Unmarshal([]byte(activation.ResourceManifestJSON), &manifest) == nil {
+			activeFiles = make([]string, 0, len(manifest))
+			for _, entry := range manifest {
+				activeFiles = append(activeFiles, entry.Path)
+			}
+		}
+	}
+	skillScope := ""
+	skillSource := ""
+	if pack, pErr := tools.ReadSkillPackageForTenant(activation.ControlTenantID, activation.SkillName, args); pErr == nil {
+		skillScope = pack.Info.Scope
+		skillSource = pack.Info.Source
+	}
+	_ = tools.MarkSkillUsed(activation.ControlTenantID, activation.SkillName, args)
+	_, _ = c.srv.Control.AppendEvent(ctx, control.Event{
+		TaskID: task.ID, RunID: run.ID, Type: "skill.activated", Visibility: "task", Channel: run.Channel,
+		Payload: mustJSON(map[string]interface{}{
+			"activation_id": activation.ID, "work_unit_id": activation.WorkUnitID,
+			"skill_key": activation.SkillKey, "name": activation.SkillName, "version_hash": activation.VersionHash,
+			"package_hash": activation.PackageHash, "delivery_contract_version": activation.DeliveryContractVersion,
+			"delivery_mode": activation.DeliveryMode, "delivered_main_hash": activation.DeliveredMainHash,
+			"delivered_main_bytes": activation.DeliveredMainBytes,
+			"activation_source":    "continuation", "attachment_mode": scope.AttachmentMode,
+		}),
+		IdempotencyKey: "skill-activation:" + activation.ID,
+	})
+	return &kernel.ActiveSkillContext{
+		ActivationID:            activation.ID,
+		WorkUnitID:              activation.WorkUnitID,
+		WorkUnitSequence:        activation.WorkUnitSequence,
+		Key:                     activation.SkillKey,
+		Name:                    activation.SkillName,
+		VersionHash:             activation.VersionHash,
+		Scope:                   skillScope,
+		Source:                  skillSource,
+		Body:                    body,
+		LinkedFiles:             activeFiles,
+		PackageHash:             activation.PackageHash,
+		DeliveryContractVersion: activation.DeliveryContractVersion,
+		DeliveryMode:            activation.DeliveryMode,
+		DeliveredMain:           activation.DeliveredMain,
+		DeliveredHash:           activation.DeliveredMainHash,
+		DeliveredBytes:          activation.DeliveredMainBytes,
+	}, true
 }
 
 func (c *RunCoordinator) resolveExplicitSkill(ctx context.Context, identity *control.IdentityContext, task *control.Task, run *control.Run, explicit kernel.ExplicitSkillInvocation, scope kernel.ToolInvocationScope, args map[string]interface{}) (*kernel.ActiveSkillContext, bool) {
@@ -250,10 +352,7 @@ func (c *RunCoordinator) resolveExplicitSkill(ctx context.Context, identity *con
 		c.recordExplicitSkillAvailability(ctx, task, run, explicit, "guarded", reason)
 		return nil, false
 	}
-	budget := kernel.DefaultRuntimeContextBudget()
-	if c.srv.Gateway != nil {
-		budget = c.srv.Gateway.RuntimeContextBudget()
-	}
+	budget := c.runtimeContextBudget(ctx)
 	activated, err := tools.ActivateSkillPackage(ctx, c.srv.Control, pack, tools.ActivateSkillPackageInput{
 		IdentityTenantID: identity.TenantID, ControlTenantID: identity.TenantID,
 		PersonID: identity.PersonID, WorkspaceID: run.WorkspaceID, RunID: run.ID,
@@ -301,6 +400,16 @@ func (c *RunCoordinator) recordSkillAvailability(ctx context.Context, task *cont
 			"state": state, "reason": strings.TrimSpace(reason),
 		}),
 	})
+}
+
+func (c *RunCoordinator) runtimeContextBudget(ctx context.Context) kernel.RuntimeContextBudget {
+	if bundle, ok := kernel.RuntimeContextBundleFromContext(ctx); ok && bundle.Budget.SkillMainBytes > 0 {
+		return bundle.Budget
+	}
+	if c != nil && c.srv != nil && c.srv.Gateway != nil {
+		return c.srv.Gateway.RuntimeContextBudget()
+	}
+	return kernel.DefaultRuntimeContextBudget()
 }
 
 func skillInfoMainPath(info tools.SkillInfo) string {

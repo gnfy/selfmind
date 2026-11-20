@@ -386,3 +386,41 @@ func TestCompletionSkipsAuxiliaryObservationsOnVerifiedStepsAndNarrowsMixedFresh
 		t.Fatalf("PrepareRunCompletion(done) blocked on non-required step with stale discovery observations: %v", err)
 	}
 }
+
+func TestCompletionAutoExpandsAllPassingVerificationRefsOnMultiCheckStep(t *testing.T) {
+	ctx := context.Background()
+	s, owner, _, run := newRecoveryFixture(t)
+	plan, err := s.SyncRunPlan(ctx, owner.TenantID, run.ID, "", []RunPlanStepInput{
+		{Step: "Verify backend and frontend release", Status: "in_progress", SuccessCriteria: "both checks pass", VerificationRequired: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepID := plan.Plan.Steps[0].StepID
+	b1, err := s.ResolveVerificationBinding(ctx, owner.TenantID, run.ID, verification.Binding{StepID: stepID, Target: "backend"}, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendObservedCheck(t, s, run.ID, "verify-backend", b1, 10)
+	b2, err := s.ResolveVerificationBinding(ctx, owner.TenantID, run.ID, verification.Binding{StepID: stepID, Target: "frontend"}, "/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendObservedCheck(t, s, run.ID, "verify-frontend", b2, 20)
+
+	// Both bare step_id assessment (no evidence_refs) and single-ref assessment (citing only the latest check)
+	// should auto-expand to cover all passing verification checks on the step during PrepareRunCompletion.
+	for _, refs := range [][]string{nil, {"verify-frontend"}} {
+		candidate, err := s.PrepareRunCompletion(ctx, owner.TenantID, owner.PersonID, run.ID, RunCompletionInput{
+			ExpectedPlanVersion: plan.Plan.Version,
+			Status:              "done",
+			Assessments: []verification.Assessment{
+				{StepID: stepID, EvidenceRefs: refs, Result: "met", Reason: "Both backend and frontend checks passed."},
+			},
+		})
+		if err != nil || candidate == nil {
+			t.Fatalf("PrepareRunCompletion(refs=%v) failed on multi-check step: %v", refs, err)
+		}
+	}
+}
+

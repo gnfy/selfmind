@@ -258,6 +258,41 @@ func TestCrossEndpointDeliveryOverrideDetectedForSyncCLIRun(t *testing.T) {
 	}
 }
 
+func TestAttachedCLISessionSuppressesDuplicatePreferredIMPush(t *testing.T) {
+	daemon, store, identity, task, _ := newApprovalTestServer(t)
+	ctx := context.Background()
+	run, err := store.StartRun(ctx, task, "cli-session-live", "resumed approval continuation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BindAccount(ctx, identity.TenantID, identity.PersonID, "weixin", "wx-bound", "WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &recordingSender{}
+	daemon.Delivery = delivery.NewService(store, recorder, delivery.Options{})
+
+	_, unsubscribe := daemon.events().subscribe(identity.PersonID, "cli-session-live", "")
+	req := api.MessageRequest{Platform: "cli", Channel: "cli-session-live"}
+	resp := api.MessageResponse{Task: task, Run: run, Content: "Final answer already shown in TUI"}
+
+	if !daemon.coordinator().deliverAsyncResult(ctx, identity, req, resp) {
+		t.Fatal("expected attached CLI session delivery to be accepted")
+	}
+	if len(recorder.messages) != 0 {
+		t.Fatalf("expected no duplicate IM push while CLI session is attached, got %+v", recorder.messages)
+	}
+
+	// Once the TUI detaches, a background completion falls back to preferred IM.
+	unsubscribe()
+	if !daemon.coordinator().deliverAsyncResult(ctx, identity, req, resp) {
+		t.Fatal("expected detached CLI delivery to fall back to preferred IM")
+	}
+	if len(recorder.messages) != 1 || recorder.messages[0].Platform != "weixin" {
+		t.Fatalf("expected fallback IM delivery after detach, got %+v", recorder.messages)
+	}
+}
+
+
 func TestRecordToolOutputIsLiveOnly(t *testing.T) {
 	store := controltest.NewStore(t)
 	t.Cleanup(func() { _ = store.Close() })
@@ -403,5 +438,48 @@ func TestAggregateGatewayResponseKeepsAnswerProseAcrossBookkeepingCalls(t *testi
 				t.Fatalf("content=%q hasFinal=%v err=%v, want %q", content, hasFinal, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestAggregateGatewayResponseDoesNotPublishAssistantAfterCommittedTurn(t *testing.T) {
+	srv := &Server{}
+	task := &control.Task{ID: "task-1", TenantID: "default", PersonID: "person-1"}
+	run := &control.Run{ID: "run-1", TaskID: task.ID, TenantID: task.TenantID, PersonID: task.PersonID}
+	sub, unsub := srv.events().subscribe(task.PersonID, "cli", "")
+	defer unsub()
+
+	session := &runCompletionSession{
+		coordinator: srv.coordinator(),
+		task:        task,
+		run:         run,
+		result: &api.MessageResponse{
+			Content: "Final conclusion.\n\nObserved condition: met.",
+			Outcome: &api.RunOutcome{Status: "done"},
+		},
+	}
+	ctx := context.WithValue(context.Background(), runCompletionSessionKey{}, session)
+
+	stream := make(chan llm.StreamEvent, 2)
+	stream <- llm.StreamEvent{
+		EventType: "turn.completed",
+		Content:   "Final conclusion.\n\nObserved condition: met.",
+		Payload: map[string]interface{}{
+			"status":                  "done",
+			"completion_reason":       "completed",
+			"declared_final_response": "true",
+		},
+	}
+	close(stream)
+
+	content, _, _, hasFinal, err := srv.coordinator().aggregateGatewayResponse(
+		ctx, "cli", task, run, &router.HandleResponse{Stream: stream, IsStreaming: true},
+	)
+	if err != nil || !hasFinal || content != "Final conclusion.\n\nObserved condition: met." {
+		t.Fatalf("content=%q hasFinal=%v err=%v", content, hasFinal, err)
+	}
+	select {
+	case evt := <-sub.ch:
+		t.Fatalf("unexpected live event published after committed turn: %+v", evt)
+	default:
 	}
 }

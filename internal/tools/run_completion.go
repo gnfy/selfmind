@@ -35,7 +35,7 @@ func NewFinishRunToolWithStore(store *PlanStore) *FinishRunTool {
 	tool := &FinishRunTool{
 		BaseTool: BaseTool{
 			name:        "finish_run",
-			description: "Finish after observing work results. Submit status and final_response once; include final changed steps in plan_patch instead of a separate final update_plan. Omit plan_patch if no steps change. assessments are Main's condition judgments; step_id with evidence_refs can associate existing observations. Static reads cannot prove executable gates. Unmet necessary work stays open. No new work in the finish batch.",
+			description: "Finish with status/final_response and observed results. plan_patch: close remaining open steps when done; omit if unchanged. assessments: step_id/evidence_refs. Static reads cannot prove executable gates. No new work in batch.",
 			schema: ToolSchema{
 				Type:                 "object",
 				AdditionalProperties: rejectAdditionalProperties(),

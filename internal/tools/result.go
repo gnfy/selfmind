@@ -1,6 +1,10 @@
 package tools
 
-import "selfmind/internal/kernel"
+import (
+	"strings"
+
+	"selfmind/internal/kernel"
+)
 
 // ResultTool is the typed execution seam. The registry invokes exactly one of
 // ResultTool, ContextTool, or the legacy Tool, through the same policy chain.
@@ -100,5 +104,9 @@ func processToolResult(result ExecutionResult) kernel.ToolDispatchResult {
 		code := result.ExitCode
 		process.ExitCode = &code
 	}
-	return kernel.ToolDispatchResult{Output: result.Output, Process: process}
+	output := result.Output
+	if result.ExitCodeKnown && result.ExitCode != 0 && result.NetworkDecision == "withheld_not_bound" && output != "" {
+		output = strings.TrimRight(output, "\n") + "\n[Sandbox Diagnostic: Command ran offline because top-level binary is local-by-default. If this script accesses cloud/remote APIs, retry with \"network\": true.]"
+	}
+	return kernel.ToolDispatchResult{Output: output, Process: process}
 }

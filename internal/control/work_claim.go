@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"selfmind/internal/executionenv"
 )
 
@@ -55,9 +56,14 @@ func (s *Store) continuationClaimWithRetry(ctx context.Context, tenantID, person
 	if personID == "" || sourceRunID == "" || resumesRunID == "" || sourceRunID == resumesRunID {
 		return nil, fmt.Errorf("person, interaction run, and distinct parent run are required")
 	}
+	srcKey, dstKey, conflict := s.CheckContinuationWorkKeyConflict(ctx, tenantID, sourceRunID, resumesRunID)
+	if conflict {
+		return nil, fmt.Errorf("%w: current run targets %s while continuation target %s belongs to %s", ErrWorkKeyMismatch, srcKey, resumesRunID, dstKey)
+	}
+	inheritedWorkKey := strings.ToUpper(strings.TrimSpace(dstKey))
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		err = s.claimInteractionContinuationOnce(ctx, tenantID, personID, sourceRunID, resumesRunID, retarget)
+		err = s.claimInteractionContinuationOnce(ctx, tenantID, personID, sourceRunID, resumesRunID, inheritedWorkKey, retarget)
 		if err == nil {
 			return s.GetRun(ctx, tenantID, sourceRunID)
 		}
@@ -86,7 +92,7 @@ func loadContinuationRunDomainTx(ctx context.Context, tx *sql.Tx, tenantID, runI
 	return domain, err
 }
 
-func (s *Store) claimInteractionContinuationOnce(ctx context.Context, tenantID, personID, sourceRunID, resumesRunID string, retarget bool) error {
+func (s *Store) claimInteractionContinuationOnce(ctx context.Context, tenantID, personID, sourceRunID, resumesRunID, inheritedWorkKey string, retarget bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -149,13 +155,14 @@ func (s *Store) claimInteractionContinuationOnce(ctx context.Context, tenantID, 
 			return fmt.Errorf("direct continuation requires a single-run interaction thread")
 		}
 	}
-	child := &Run{ID: sourceRunID, TenantID: tenantID, PersonID: personID, TaskID: parent.threadID, ResumesRunID: resumesRunID}
+	child := &Run{ID: sourceRunID, TenantID: tenantID, PersonID: personID, TaskID: parent.threadID, ResumesRunID: resumesRunID, WorkKey: inheritedWorkKey}
 	if err := validateResumeClaimTx(ctx, tx, child); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE runs SET thread_id = ?, resumes_run_id = ?
+	result, err := tx.ExecContext(ctx, `UPDATE runs SET thread_id = ?, resumes_run_id = ?,
+		work_key = CASE WHEN COALESCE(work_key, '') = '' THEN ? ELSE work_key END
 		WHERE tenant_id = ? AND person_id = ? AND id = ? AND status = 'running' AND COALESCE(resumes_run_id, '') = ?`,
-		parent.threadID, resumesRunID, tenantID, personID, sourceRunID, source.parentID)
+		parent.threadID, resumesRunID, child.WorkKey, tenantID, personID, sourceRunID, source.parentID)
 	if err != nil {
 		if strings.Contains(err.Error(), "parent_once") {
 			return ErrResumeTargetClaimed
@@ -184,6 +191,11 @@ func (s *Store) claimInteractionContinuationOnce(ctx context.Context, tenantID, 
 		return err
 	}
 	now := time.Now().Unix()
+	if !retarget && childPlan == nil {
+		if err := inheritParentSkillActivationTx(ctx, tx, tenantID, sourceRunID, resumesRunID, now); err != nil {
+			return err
+		}
+	}
 	// The person deliberately continued this work: the parent thread is
 	// listed work again even if it had been archived, mirroring explicit
 	// /resume. Presentation only; execution authority already matched.
@@ -268,4 +280,185 @@ func (s *Store) threadIDForRun(ctx context.Context, tenantID, runID string) stri
 		return ""
 	}
 	return strings.TrimSpace(threadID)
+}
+
+func inheritableSkillActivationState(act *SkillActivation) bool {
+	if act == nil {
+		return false
+	}
+	switch act.State {
+	case SkillActivationSelected, SkillActivationActive, SkillActivationParked, SkillActivationCompleted:
+		return true
+	case SkillActivationFallback:
+		return act.FallbackReason == "run ended with status interrupted"
+	default:
+		return false
+	}
+}
+
+// LatestInheritableSkillActivation returns the parent run's latest main-lane
+// Skill activation eligible for continuation inheritance, walking up the
+// resumes_run_id chain when an intermediate run recorded no activation row at
+// all, or nil when the latest activation was abandoned/quarantined.
+func (s *Store) LatestInheritableSkillActivation(ctx context.Context, tenantID, runID string) (*SkillActivation, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	currentRunID := strings.TrimSpace(runID)
+	seen := map[string]bool{}
+	for hop := 0; hop < 16 && currentRunID != "" && !seen[currentRunID]; hop++ {
+		seen[currentRunID] = true
+		row := s.db.QueryRowContext(ctx, `SELECT id, identity_tenant_id, control_tenant_id, person_id,
+			workspace_id, run_id, sequence, work_unit_id, execution_lane, primary_task_id,
+			related_task_id, skill_key, skill_name, version_hash, activation_source, attachment_mode,
+			state, fallback_reason, selected_at, finished_at, package_hash, delivery_contract_version,
+			delivery_mode, delivered_main, delivered_main_hash, delivered_main_bytes, resource_manifest_json
+			FROM run_skill_activations
+			WHERE identity_tenant_id = ? AND run_id = ? AND execution_lane = 'main'
+			ORDER BY sequence DESC LIMIT 1`, tenantID, currentRunID)
+		act, err := scanSkillActivation(row)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		if err == nil && act != nil {
+			if !inheritableSkillActivationState(act) {
+				return nil, nil
+			}
+			var versionState string
+			if err := s.db.QueryRowContext(ctx, `SELECT state FROM skill_versions
+				WHERE control_tenant_id = ? AND skill_key = ? AND version_hash = ?`,
+				act.ControlTenantID, act.SkillKey, act.VersionHash).Scan(&versionState); err != nil && err != sql.ErrNoRows {
+				return nil, err
+			}
+			if versionState == "quarantined" {
+				return nil, nil
+			}
+			return act, nil
+		}
+		var parentRunID string
+		if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(resumes_run_id, '') FROM runs WHERE tenant_id = ? AND id = ?`,
+			tenantID, currentRunID).Scan(&parentRunID); err != nil {
+			break
+		}
+		currentRunID = strings.TrimSpace(parentRunID)
+	}
+	return nil, nil
+}
+
+// InheritParentSkillActivation copies the parent run's active/parked/completed
+// Skill activation onto childRunID's active or pending work unit with
+// activation_source="continuation", idempotently returning the child's active
+// main-lane Skill activation.
+func (s *Store) InheritParentSkillActivation(ctx context.Context, tenantID, childRunID, parentRunID string) (*SkillActivation, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	tenantID = normalizeTenant(tenantID)
+	childRunID = strings.TrimSpace(childRunID)
+	parentRunID = strings.TrimSpace(parentRunID)
+	if childRunID == "" || parentRunID == "" {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := inheritParentSkillActivationTx(ctx, tx, tenantID, childRunID, parentRunID, time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	unit, err := s.CurrentRunWorkUnit(ctx, tenantID, childRunID)
+	if err != nil || unit == nil {
+		return nil, err
+	}
+	return s.ActiveSkillActivation(ctx, tenantID, childRunID, unit.ID, "main")
+}
+
+func inheritParentSkillActivationTx(ctx context.Context, tx *sql.Tx, tenantID, childRunID, parentRunID string, now int64) error {
+	var childCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM run_skill_activations WHERE identity_tenant_id = ? AND run_id = ?`,
+		tenantID, childRunID).Scan(&childCount); err != nil {
+		return err
+	}
+	if childCount > 0 {
+		return nil
+	}
+	var parentAct *SkillActivation
+	currentRunID := strings.TrimSpace(parentRunID)
+	seen := map[string]bool{}
+	for hop := 0; hop < 16 && currentRunID != "" && !seen[currentRunID]; hop++ {
+		seen[currentRunID] = true
+		row := tx.QueryRowContext(ctx, `SELECT id, identity_tenant_id, control_tenant_id, person_id,
+			workspace_id, run_id, sequence, work_unit_id, execution_lane, primary_task_id,
+			related_task_id, skill_key, skill_name, version_hash, activation_source, attachment_mode,
+			state, fallback_reason, selected_at, finished_at, package_hash, delivery_contract_version,
+			delivery_mode, delivered_main, delivered_main_hash, delivered_main_bytes, resource_manifest_json
+			FROM run_skill_activations
+			WHERE identity_tenant_id = ? AND run_id = ? AND execution_lane = 'main'
+			ORDER BY sequence DESC LIMIT 1`, tenantID, currentRunID)
+		act, err := scanSkillActivation(row)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil && act != nil {
+			if !inheritableSkillActivationState(act) {
+				return nil
+			}
+			parentAct = act
+			break
+		}
+		var nextParentID string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(resumes_run_id, '') FROM runs WHERE tenant_id = ? AND id = ?`,
+			tenantID, currentRunID).Scan(&nextParentID); err != nil {
+			break
+		}
+		currentRunID = strings.TrimSpace(nextParentID)
+	}
+	if parentAct == nil {
+		return nil
+	}
+	var versionState string
+	if err := tx.QueryRowContext(ctx, `SELECT state FROM skill_versions
+		WHERE control_tenant_id = ? AND skill_key = ? AND version_hash = ?`,
+		parentAct.ControlTenantID, parentAct.SkillKey, parentAct.VersionHash).Scan(&versionState); err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if versionState == "quarantined" {
+		return nil
+	}
+	unit, err := scanRunWorkUnit(tx.QueryRowContext(ctx, `SELECT id, identity_tenant_id, person_id, workspace_id, run_id, sequence,
+		primary_task_id, related_task_id, goal_digest, plan_status, status, outcome_summary,
+		verification_state, verification_refs_json, started_at, created_at, finished_at,
+		started_cursor, finished_cursor
+		FROM run_work_units
+		WHERE identity_tenant_id = ? AND run_id = ? AND status IN ('pending', 'active')
+		ORDER BY CASE WHEN plan_status = 'in_progress' THEN 0 ELSE 1 END, sequence LIMIT 1`,
+		tenantID, childRunID))
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO run_skill_activations
+		(id, identity_tenant_id, control_tenant_id, person_id, workspace_id, run_id, sequence,
+		 work_unit_id, execution_lane, primary_task_id, related_task_id, skill_key, skill_name,
+		 version_hash, package_hash, activation_source, attachment_mode, delivery_contract_version,
+		 delivery_mode, delivered_main, delivered_main_hash, delivered_main_bytes, resource_manifest_json,
+		 state, selected_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"activation_"+uuid.NewString(), tenantID, parentAct.ControlTenantID, unit.PersonID, unit.WorkspaceID,
+		childRunID, 1, unit.ID, "main", unit.PrimaryTaskID, unit.RelatedTaskID, parentAct.SkillKey,
+		parentAct.SkillName, parentAct.VersionHash, parentAct.PackageHash, "continuation",
+		parentAct.AttachmentMode, parentAct.DeliveryContractVersion, parentAct.DeliveryMode,
+		parentAct.DeliveredMain, parentAct.DeliveredMainHash, parentAct.DeliveredMainBytes,
+		parentAct.ResourceManifestJSON, SkillActivationActive, now); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE run_work_units SET status = 'active' WHERE id = ? AND status = 'pending'`, unit.ID)
+	return err
 }

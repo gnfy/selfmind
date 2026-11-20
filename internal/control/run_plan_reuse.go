@@ -41,14 +41,10 @@ func priorVerificationReuseChecksTx(ctx context.Context, tx *sql.Tx, tenant, chi
 		return nil, err
 	}
 	if checked {
-		if step.ReuseReason == carriedVerificationReason {
-			// The runtime's own carry is a default for a step nobody looked at
-			// again. What this Run has since observed for the step is the
-			// evidence, so the carry adopts nothing; only Main's explicit
-			// adoption conflicts with a current check.
-			return nil, nil
-		}
-		return nil, reusePreconditionf("this run has already checked the step; use its current result instead")
+		// When this Run has already executed a check for the step, that current
+		// observation is the effective evidence regardless of whether the prior
+		// reuse marker was carried by the runtime or set earlier in the Run.
+		return nil, nil
 	}
 	sourceStepID, sourceVersion := step.SourceStepID, step.SourcePlanVersion
 	// Every run between the original observation and this one can have changed

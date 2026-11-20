@@ -10,6 +10,7 @@ import (
 	"selfmind/internal/gateway/api"
 	"selfmind/internal/gateway/router"
 	"selfmind/internal/kernel"
+	"selfmind/internal/tools"
 )
 
 // classifyIntent leaves semantic interpretation to Main inside the Run.
@@ -75,7 +76,13 @@ func (c *RunCoordinator) withResumeContext(ctx context.Context, identity *contro
 	store := c.srv.Control
 	handoff, _ := store.RunHandoff(ctx, identity.TenantID, identity.PersonID, parent.ID)
 	events, _ := store.ListRunEvents(ctx, identity.TenantID, identity.PersonID, task.ID, parent.ID, 8)
-	if handoff == nil && len(events) == 0 {
+	var parentAct *control.SkillActivation
+	var viewedSections string
+	if act, err := store.LatestInheritableSkillActivation(ctx, identity.TenantID, parent.ID); err == nil && act != nil {
+		parentAct = act
+		viewedSections = tools.InheritedSkillViewedSections(ctx, store, identity.TenantID, identity.PersonID, task.ID, parent.ID, act)
+	}
+	if handoff == nil && len(events) == 0 && viewedSections == "" {
 		return input
 	}
 	if kernel.HasLoopResumeMessages(ctx) {
@@ -165,10 +172,36 @@ func (c *RunCoordinator) withResumeContext(ctx context.Context, identity *contro
 		}
 		sb.WriteString("This plan is inherited from the continued run. For multi-step work, call update_plan with a complete snapshot that keeps the completed steps, then continue from the in-progress step.\n")
 	}
+	if parentAct != nil && viewedSections != "" {
+		fmt.Fprintf(&sb, "[Previously viewed Skill sections in continued run: %s]\n%s\n", parentAct.SkillName, viewedSections)
+	}
 	sb.WriteString("Continue from this state. Do not restart completed work unless the user asks for a restart.\n")
 	sb.WriteString("[/SelfMind resume context]\n\n")
 	sb.WriteString(input)
 	return sb.String()
+}
+
+// withTaskSkillViewedContext injects previously viewed paged Skill sections from
+// earlier runs on the same task when withResumeContext did not run (for example,
+// when the preceding run finished with status "done" and the follow-up run
+// inherits the Skill via task_skill_bindings with parent == nil).
+func (c *RunCoordinator) withTaskSkillViewedContext(ctx context.Context, identity *control.IdentityContext, task *control.Task, run *control.Run, input string) string {
+	if c == nil || c.srv == nil || c.srv.Control == nil || identity == nil || task == nil || run == nil {
+		return input
+	}
+	if kernel.HasLoopResumeMessages(ctx) || strings.Contains(input, "[Previously viewed Skill sections in continued run:") {
+		return input
+	}
+	store := c.srv.Control
+	act, err := store.ActiveSkillActivation(ctx, identity.TenantID, run.ID, run.WorkUnitID, "main")
+	if err != nil || act == nil || act.DeliveryMode != kernel.SkillDeliveryModePaged {
+		return input
+	}
+	viewedSections := tools.InheritedSkillViewedSections(ctx, store, identity.TenantID, identity.PersonID, task.ID, run.ResumesRunID, act)
+	if viewedSections == "" {
+		return input
+	}
+	return fmt.Sprintf("[Previously viewed Skill sections in continued run: %s]\n%s\n\n%s", act.SkillName, viewedSections, input)
 }
 
 // resumeChangedFiles returns up to `limit` distinct file paths the parent run

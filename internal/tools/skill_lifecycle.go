@@ -28,7 +28,7 @@ func NewSkillSelectTool(store *control.Store) *SkillSelectTool {
 					"candidate_ref": {Type: "string", Description: "Opaque current-work-unit reference shown in the Skill candidate catalogue. Use this for model-selected Skills."},
 					"name":          {Type: "string", Description: "Existing active skill name. Omit only to resolve the current work unit's related task binding."},
 					"reason":        {Type: "string", Description: "Short reason this skill applies to the current work unit."},
-					"work_unit_id":  {Type: "string", Description: "Optional stable work-unit id returned in plan events. Omit to select the current in-progress work unit."},
+					"work_unit_id":  {Type: "string", Description: "Optional server-issued work-unit id returned in plan events. Omit to select the current in-progress work unit; never invent an id."},
 				},
 				Required: []string{"reason"},
 			},
@@ -70,6 +70,27 @@ func (t *SkillSelectTool) Execute(args map[string]interface{}) (string, error) {
 			scope.PersonID, scope.RunID, strings.TrimSpace(workUnitID), strings.TrimSpace(candidateRef))
 		if err != nil {
 			return "", err
+		}
+		if issuedRef == nil && strings.TrimSpace(workUnitID) != "" {
+			if units, listErr := t.store.ListRunWorkUnits(ContextFromArgs(args), scope.ControlTenantID, scope.RunID); listErr == nil {
+				knownUnit := false
+				for _, u := range units {
+					if u.ID == strings.TrimSpace(workUnitID) {
+						knownUnit = true
+						break
+					}
+				}
+				if !knownUnit {
+					if unit, curErr := t.store.CurrentRunWorkUnit(ContextFromArgs(args), scope.ControlTenantID, scope.RunID); curErr == nil && unit != nil && unit.ID != "" {
+						workUnitID = unit.ID
+						issuedRef, err = t.store.ResolveSkillCandidateRef(ContextFromArgs(args), scope.ControlTenantID,
+							scope.PersonID, scope.RunID, workUnitID, strings.TrimSpace(candidateRef))
+						if err != nil {
+							return "", err
+						}
+					}
+				}
+			}
 		}
 		if issuedRef == nil {
 			return "", newStableToolError(errors.New("candidate ref is not scoped to the current work unit"), "candidate_unknown", "stale_precondition",

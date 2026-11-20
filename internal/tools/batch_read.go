@@ -59,6 +59,25 @@ func NewBatchReadTool(dispatch func(string, map[string]interface{}) (string, err
 	if len(metadata) > 0 {
 		metadataProvider = metadata[0]
 	}
+	operationItemDef := &PropertyDef{
+		Type: "object",
+		Properties: map[string]PropertyDef{
+			"tool":           {Type: "string", Enum: []string{"read_file", "search_files", "ls_r"}},
+			"path":           {Type: "string"},
+			"pattern":        {Type: "string"},
+			"offset":         {Type: "integer"},
+			"line_numbers":   {Type: "boolean"},
+			"match_mode":     {Type: "string", Enum: []string{"literal", "regex"}},
+			"output_mode":    {Type: "string", Enum: []string{"files", "content"}},
+			"file_glob":      {Type: "string"},
+			"recursive":      {Type: "boolean"},
+			"limit":          {Type: "integer"},
+			"max_entries":    {Type: "integer"},
+			"max_bytes":      {Type: "integer"},
+			"max_file_bytes": {Type: "integer"},
+			"timeout":        {Type: "integer"},
+		},
+	}
 	return &BatchReadTool{
 		BaseTool: BaseTool{
 			name:        "batch_read",
@@ -72,34 +91,31 @@ func NewBatchReadTool(dispatch func(string, map[string]interface{}) (string, err
 				Properties: map[string]PropertyDef{
 					"candidate_id": {Type: "string", Description: "Optional enabled evolution candidate id shown in daemon context."},
 					"operations": {
-						Type: "array", Description: "Independent local read-only operations, maximum 8.",
-						Items: &PropertyDef{
-							Type: "object",
-							Properties: map[string]PropertyDef{
-								"tool":           {Type: "string", Enum: []string{"read_file", "search_files", "ls_r"}},
-								"path":           {Type: "string"},
-								"pattern":        {Type: "string"},
-								"offset":         {Type: "integer"},
-								"line_numbers":   {Type: "boolean"},
-								"match_mode":     {Type: "string", Enum: []string{"literal", "regex"}},
-								"output_mode":    {Type: "string", Enum: []string{"files", "content"}},
-								"file_glob":      {Type: "string"},
-								"recursive":      {Type: "boolean"},
-								"limit":          {Type: "integer"},
-								"max_entries":    {Type: "integer"},
-								"max_bytes":      {Type: "integer"},
-								"max_file_bytes": {Type: "integer"},
-								"timeout":        {Type: "integer"},
-							},
-							Required: []string{"tool"},
-						},
+						Type:        "array",
+						Description: "Independent local read-only operations, maximum 8.",
+						Items:       operationItemDef,
 					},
 				},
-				Required: []string{"operations"},
 			},
 		},
 		dispatch: dispatch, metadata: metadataProvider,
 	}
+}
+
+// Historical aliases remain executable without repeating the full operation
+// schema in every model request. The canonical model surface is operations.
+func (t *BatchReadTool) argumentSchema() ToolSchema {
+	schema := t.Schema()
+	properties := make(map[string]PropertyDef, len(schema.Properties)+2)
+	for key, value := range schema.Properties {
+		properties[key] = value
+	}
+	alias := properties["operations"]
+	alias.Description = "Alias for operations."
+	properties["requests"] = alias
+	properties["paths"] = PropertyDef{Type: "array", Items: &PropertyDef{Type: "string"}}
+	schema.Properties = properties
+	return schema
 }
 
 func (t *BatchReadTool) Execute(args map[string]interface{}) (string, error) {
@@ -112,27 +128,62 @@ func (t *BatchReadTool) ExecuteContext(ctx context.Context, args map[string]inte
 	}
 	rawOperations, ok := args["operations"].([]interface{})
 	if !ok || len(rawOperations) == 0 {
+		rawOperations, _ = args["requests"].([]interface{})
+	}
+	if len(rawOperations) == 0 {
+		switch rawPaths := args["paths"].(type) {
+		case []interface{}:
+			for _, p := range rawPaths {
+				if s, ok := p.(string); ok && strings.TrimSpace(s) != "" {
+					rawOperations = append(rawOperations, map[string]interface{}{
+						"tool": "read_file",
+						"path": strings.TrimSpace(s),
+					})
+				}
+			}
+		case []string:
+			for _, s := range rawPaths {
+				if strings.TrimSpace(s) != "" {
+					rawOperations = append(rawOperations, map[string]interface{}{
+						"tool": "read_file",
+						"path": strings.TrimSpace(s),
+					})
+				}
+			}
+		}
+	}
+	if len(rawOperations) == 0 {
 		return "", fmt.Errorf("operations must contain at least one item")
 	}
 	if len(rawOperations) > batchReadMaxOperations {
 		return "", fmt.Errorf("operations exceeds the maximum of %d", batchReadMaxOperations)
 	}
 	candidateID, _ := args["candidate_id"].(string)
-	results := make([]batchReadItemResult, 0, len(rawOperations))
-	failures := 0
+	operations := make([]batchReadOperation, 0, len(rawOperations))
+	seen := make(map[batchReadOperation]bool, len(rawOperations))
 	for index, raw := range rawOperations {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		default:
-		}
 		encoded, _ := json.Marshal(raw)
 		var operation batchReadOperation
 		if err := json.Unmarshal(encoded, &operation); err != nil {
 			return "", fmt.Errorf("operation %d is invalid: %w", index+1, err)
 		}
+		operation = normalizeBatchReadOperation(operation)
 		if !batchReadAllowedTool(operation.Tool) {
 			return "", fmt.Errorf("operation %d uses disallowed tool %q", index+1, operation.Tool)
+		}
+		if seen[operation] {
+			continue
+		}
+		seen[operation] = true
+		operations = append(operations, operation)
+	}
+	results := make([]batchReadItemResult, 0, len(operations))
+	failures := 0
+	for index, operation := range operations {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		default:
 		}
 		if !kernel.ConsumeNestedActionTool(ctx) {
 			failures++
@@ -239,6 +290,24 @@ func batchReadPublicArgs(args map[string]interface{}) map[string]interface{} {
 		}
 	}
 	return out
+}
+
+func normalizeBatchReadOperation(op batchReadOperation) batchReadOperation {
+	op.Tool = strings.TrimSpace(op.Tool)
+	op.Path = strings.TrimSpace(op.Path)
+	op.Pattern = strings.TrimSpace(op.Pattern)
+	op.FileGlob = strings.TrimSpace(op.FileGlob)
+	op.MatchMode = strings.TrimSpace(op.MatchMode)
+	op.OutputMode = strings.TrimSpace(op.OutputMode)
+	if op.Tool == "" {
+		switch {
+		case op.Pattern != "":
+			op.Tool = "search_files"
+		case op.Path != "":
+			op.Tool = "read_file"
+		}
+	}
+	return op
 }
 
 func batchReadAllowedTool(tool string) bool {

@@ -518,3 +518,32 @@ func TestSkillViewIsInspectionNotActivation(t *testing.T) {
 		t.Fatalf("skill_view emitted execution attribution: %+v ok=%v", event, ok)
 	}
 }
+
+func TestSkillSelectFallsBackToCurrentWorkUnitWhenModelInventsWorkUnitID(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	store, err := control.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	identity, _ := store.ResolveOrCreateAccount(ctx, "default", "cli", "invented-unit", "Invented Unit")
+	task, _ := store.CreateTask(ctx, control.TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, Title: "select", Channel: "cli"})
+	run, _ := store.StartRun(ctx, task, "cli", "select skill")
+	if _, err := NewSkillManageTool().Execute(directSkillMutationArgs(map[string]interface{}{
+		"action": "create", "name": "release-flow", "description": "release flow",
+		"content": "## Procedure\nRun release.", "source": SkillSourceAgentCreated,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	ref := issueSkillCandidateRefForTest(t, store, identity, run, "release-flow")
+	scope := kernel.ToolInvocationScope{ControlTenantID: identity.TenantID, PersonID: identity.PersonID,
+		RunID: run.ID, WorkUnitID: run.WorkUnitID, ExecutionLane: "main"}
+	selected, err := NewSkillSelectTool(store).Execute(map[string]interface{}{
+		"candidate_ref": ref, "work_unit_id": "ruqx-1542-s2", "reason": "matches release flow",
+		"_context": ctx, "_invocation_scope": scope,
+	})
+	if err != nil || !strings.Contains(selected, `"name":"release-flow"`) {
+		t.Fatalf("skill_select with invented work_unit_id failed: %s err=%v", selected, err)
+	}
+}

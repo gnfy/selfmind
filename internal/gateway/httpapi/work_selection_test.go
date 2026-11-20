@@ -453,3 +453,84 @@ func TestLiveCorrectionReplacesImplicitSelectionBeforeEffects(t *testing.T) {
 		t.Fatalf("wrong parent was consumed by corrected selection: %+v", wrongCandidates)
 	}
 }
+
+type effectAfterTransferProposalProvider struct {
+	targetRunID string
+	path        string
+	calls       int
+}
+
+func (p *effectAfterTransferProposalProvider) ChatCompletion(context.Context, []llm.Message) (string, error) {
+	return "done", nil
+}
+func (p *effectAfterTransferProposalProvider) Chat(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
+	return &llm.ChatResponse{Content: "done"}, nil
+}
+func (p *effectAfterTransferProposalProvider) StreamChat(_ context.Context, _ llm.ChatRequest) (<-chan llm.StreamEvent, error) {
+	p.calls++
+	out := make(chan llm.StreamEvent, 1)
+	defer close(out)
+	switch p.calls {
+	case 1:
+		out <- llm.StreamEvent{ToolCalls: []llm.ToolCall{{ID: "select-transfer", Function: "work_select", Args: `{"action":"resume","run_id":"` + p.targetRunID + `"}`}}}
+	case 2:
+		// Attempt an effectful tool after a cross-domain transfer proposal.
+		out <- llm.StreamEvent{ToolCalls: []llm.ToolCall{{ID: "bad-write", Function: "write_file", Args: `{"path":"` + p.path + `","content":"polluted"}`}}}
+	default:
+		out <- llm.StreamEvent{Content: "Queued continuation without executing effects here."}
+	}
+	return out, nil
+}
+
+func TestProposedTransferRefusesSubsequentEffectfulToolsAndPreservesCommit(t *testing.T) {
+	ctx := context.Background()
+	store := controltest.NewStore(t)
+	identity, _ := store.ResolveOrCreateAccount(ctx, "default", "cli", "local", "Local")
+	targetTask, _ := store.CreateTask(ctx, control.TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, Title: "checkpointed release", Channel: "cli"})
+	targetRun, _ := store.StartRunWithOptions(ctx, targetTask, "cli", "checkpointed release", control.StartRunOptions{ExecutionRoots: []executionenv.RootBinding{{
+		Path: "/parent-workspace", Role: executionenv.RootRolePrimary, AccessCap: executionenv.RootAccessWrite, Source: executionenv.RootSourceWorkspace,
+	}}})
+	_ = store.FinishRun(ctx, identity.TenantID, targetRun.ID, "waiting_user")
+
+	// The new interaction has no "/parent-workspace" root, so work_select
+	// returns status="proposed" (cross-domain transfer) rather than claiming in-place.
+	provider := &effectAfterTransferProposalProvider{targetRunID: targetRun.ID, path: t.TempDir() + "/polluted.txt"}
+	dispatcher := tools.NewDispatcherWithRegistry(tools.NewRegistry())
+	dispatcher.RegisterTool(tools.NewWorkSelectTool(store))
+	dispatcher.RegisterTool(tools.NewWriteFileTool())
+	dispatcher.RegisterTool(tools.NewFinishRunTool())
+	agent := kernel.NewAgent(memory.NewMemoryManager(nil), dispatcher, provider, "test agent", 6, 1, nil)
+	daemon := &Server{Control: store, Gateway: router.NewGateway(agent, nil), DefaultTenantID: "default"}
+	resp, status := daemon.ProcessMessage(ctx, api.MessageRequest{
+		Platform: "cli", PlatformUserID: "local", Channel: "cli", Content: "continue checkpointed release",
+	})
+	if status != 200 || resp.Outcome == nil {
+		t.Fatalf("status=%d resp=%+v", status, resp)
+	}
+	if resp.Outcome.CompletionReason == "work_selection_rejected" {
+		t.Fatalf("post-proposal effectful tool call was not gated at admission; transfer was rejected: %+v", resp.Outcome)
+	}
+	if resp.Turn == nil || strings.TrimSpace(resp.Turn.QueueID) == "" {
+		t.Fatalf("expected transfer continuation to be queued after refusing post-proposal write_file: %+v", resp)
+	}
+}
+
+func TestSupersededSpineRunsRefreshAncestorsToLatestDescendant(t *testing.T) {
+	ctx := context.Background()
+	store := controltest.NewStore(t)
+	identity, _ := store.ResolveOrCreateAccount(ctx, "default", "cli", "local", "Local")
+	task, _ := store.CreateTask(ctx, control.TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, Title: "release", Channel: "cli"})
+	parentRun, _ := store.StartRun(ctx, task, "cli", "release step 1")
+	_ = store.FinishRun(ctx, identity.TenantID, parentRun.ID, "waiting_user")
+	childRun, _ := store.StartRunWithOptions(ctx, task, "cli", "release step 2", control.StartRunOptions{ResumesRunID: parentRun.ID})
+	_ = store.FinishRun(ctx, identity.TenantID, childRun.ID, "interrupted")
+
+	interactionTask, _ := store.CreateTask(ctx, control.TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, Title: "confirm", Channel: "cli"})
+	interactionRun, _ := store.StartRun(ctx, interactionTask, "cli", "confirm")
+	daemon := &Server{Control: store, DefaultTenantID: "default"}
+	rc := daemon.coordinator().selectedTaskRuntimeContextWithMode(ctx, interactionTask, interactionRun, nil, "cli", "cli", "confirm", attachContextNone, nil)
+	repl, ok := rc.SupersededSpineRuns[parentRun.ID]
+	if !ok || repl.LatestRunID != childRun.ID || repl.LatestStatus != "interrupted" {
+		t.Fatalf("expected parentRun %s superseded by childRun %s (interrupted), got %+v", parentRun.ID, childRun.ID, rc.SupersededSpineRuns)
+	}
+}

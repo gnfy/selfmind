@@ -124,9 +124,9 @@ func (c *RunCoordinator) evidenceOutcome(ctx context.Context, tenantID, runID st
 		if item.Kind == "mutation" && evidenceChangedFiles(item.Files, transient) {
 			for _, effect := range item.Files {
 				if !transient[effect.Path] && effect.BeforeSHA256 != effect.AfterSHA256 {
-					mutations = append(mutations, verification.Mutation{Path: effect.Path, FinishedAt: item.FinishedAt})
+					mutations = append(mutations, verification.Mutation{Path: effect.Path, FinishedAt: item.FinishedAt, ToolCallID: item.ToolCallID})
 					if effect.ResolvedPath != "" && effect.ResolvedPath != effect.Path {
-						mutations = append(mutations, verification.Mutation{Path: effect.ResolvedPath, FinishedAt: item.FinishedAt})
+						mutations = append(mutations, verification.Mutation{Path: effect.ResolvedPath, FinishedAt: item.FinishedAt, ToolCallID: item.ToolCallID})
 					}
 				}
 			}
@@ -394,7 +394,7 @@ func withCompletionNotice(content string, outcome api.RunOutcome) string {
 	if reason != "" && reason != "completed" {
 		notice += " (" + reason + ")"
 	}
-	if outcome.Resumable {
+	if outcome.Resumable && outcome.CompletionReason != "work_selection_rejected" {
 		notice += `; reply "continue" to resume.`
 	} else {
 		notice += "."

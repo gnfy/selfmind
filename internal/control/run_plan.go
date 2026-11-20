@@ -211,13 +211,14 @@ func (e *planVerificationPreconditionError) Error() string {
 				// The work-unit projection reports stale evidence as not_run.
 				state = "stale"
 			}
-			line += fmt.Sprintf("verification %s; %s; next: recheck with verify replaces=<evidence id> and a reason, which stays bound to this step",
-				state, boundedPlanErrorText(block.blockers, 240))
+			line += fmt.Sprintf("step_id=%s; verification %s; %s; next: recheck with verify replaces=<evidence id> and a reason, which stays bound to this step",
+				block.stepID, state, boundedPlanErrorText(block.blockers, 640))
 			if state == "stale" {
 				line += "; declare local_dependencies: [] only when the check reads no local files"
 			}
+			line += "; no Plan transition is needed"
 		default:
-			line += fmt.Sprintf("verification %s; %s", block.state, boundedPlanErrorText(block.blockers, 240))
+			line += fmt.Sprintf("step_id=%s; verification %s; %s", block.stepID, block.state, boundedPlanErrorText(block.blockers, 640))
 		}
 		lines = append(lines, line)
 	}
@@ -434,19 +435,8 @@ func (s *Store) syncRunPlanTx(ctx context.Context, tx *sql.Tx, tenant, runID, ex
 		}
 		for _, unit := range units {
 			if unit.ID == stepWorkUnits[i] && unit.Status == WorkUnitCompleted {
-				state, _, blockers, checks := workUnitEvidenceProjectionTx(ctx, tx, runID, unit.StartedCursor, unit.FinishedCursor, step.StepID)
-				// Reuse was validated above against the exact source and declared
-				// inputs. No current check is different from a failed current check.
-				if state != "passed" && !(step.ReusePriorVerification && checks == 0) {
-					block := planVerificationBlock{stepID: step.StepID, step: step.Step, criterion: step.SuccessCriteria, state: state, blockers: blockers, checks: checks}
-					if checks == 0 && step.SourceStepID != "" && !step.ReusePriorVerification {
-						candidate := step
-						// Read-only eligibility probe. This reason is never persisted
-						// and never substitutes for Main's explicit reuse judgment.
-						candidate.ReuseReason = "Eligibility probe only; Main must assess the prior observation."
-						block.priorReuseAvailable = validatePriorVerificationReuseTx(ctx, tx, tenant, runID, candidate) == nil
-					}
-					blockedChecks = append(blockedChecks, block)
+				if block := planStepVerificationBlockTx(ctx, tx, tenant, runID, step, unit); block != nil {
+					blockedChecks = append(blockedChecks, *block)
 				}
 			}
 		}
@@ -576,10 +566,13 @@ const carriedVerificationReason = "Carried across an exact continuation; the sou
 // the step, which is the conservative outcome the import had for every step.
 func carryInheritedVerificationTx(ctx context.Context, tx *sql.Tx, tenant, runID string, steps []RunPlanStep) []RunPlanStep {
 	active := false
+	hasPending := false
 	for i := range steps {
-		if steps[i].Status == "in_progress" {
+		switch steps[i].Status {
+		case "in_progress":
 			active = true
-			break
+		case "pending":
+			hasPending = true
 		}
 	}
 	var reopened []RunPlanStep
@@ -604,6 +597,15 @@ func carryInheritedVerificationTx(ctx context.Context, tx *sql.Tx, tenant, runID
 	}
 	if !active && firstReopened >= 0 {
 		steps[firstReopened].Status = "in_progress"
+	} else if !active && !hasPending && len(steps) > 0 {
+		for i := len(steps) - 1; i >= 0; i-- {
+			if steps[i].Status == "completed" {
+				reopened = append(reopened, steps[i])
+				steps[i].Status = "in_progress"
+				steps[i].ReusePriorVerification, steps[i].ReuseReason = false, ""
+				break
+			}
+		}
 	}
 	return reopened
 }
@@ -813,8 +815,16 @@ func resolveRunPlanSteps(runID string, input []RunPlanStepInput, previous *RunPl
 			continue
 		}
 		candidate := previous.Steps[i]
-		if claimed[candidate.StepID] || candidate.Status == "completed" || candidate.Status == "cancelled" ||
-			!sameRunPlanBoundary(candidate, items[i], i == 0) {
+		if claimed[candidate.StepID] || candidate.Status == "cancelled" {
+			continue
+		}
+		if candidate.Status == "completed" {
+			if !candidate.ReusePriorVerification || items[i].Status != "completed" ||
+				(items[i].SuccessCriteria != "" && normalizeRunPlanText(items[i].SuccessCriteria) != normalizeRunPlanText(candidate.SuccessCriteria)) {
+				continue
+			}
+			items[i].Step = candidate.Step
+		} else if !sameRunPlanBoundary(candidate, items[i], i == 0) {
 			continue
 		}
 		items[i].StepID = candidate.StepID
@@ -968,9 +978,16 @@ func projectRunPlanWorkUnits(steps []RunPlanStep) ([]WorkUnitPlanInput, []int) {
 		if i+1 < len(boundaries) {
 			end = boundaries[i+1]
 		}
+		stepIDs := make([]string, 0, end-start)
+		for _, step := range steps[start:end] {
+			if id := strings.TrimSpace(step.StepID); id != "" {
+				stepIDs = append(stepIDs, id)
+			}
+		}
 		out = append(out, WorkUnitPlanInput{
 			WorkUnitID: steps[start].WorkUnitID, GoalDigest: steps[start].Step,
 			PlanStatus: aggregateRunPlanStatus(steps[start:end]), RelatedTaskID: steps[start].RelatedTaskID,
+			StepIDs: stepIDs,
 		})
 	}
 	return out, boundaries
@@ -1157,7 +1174,53 @@ func validateRunCompletionTx(ctx context.Context, tx *sql.Tx, tenant, runID stri
 		return err
 	}
 	if unverified > 0 {
-		return &completionPreconditionError{fmt.Sprintf("successful run still has %d completed plan step(s) without required verification evidence", unverified)}
+		units, err := listRunWorkUnitsTx(ctx, tx, tenant, runID)
+		if err != nil {
+			return err
+		}
+		var blocks []planVerificationBlock
+		var inconsistent []planVerificationBlock
+		inconsistentUnits := map[string]bool{}
+		unitID := ""
+		for _, step := range plan.Steps {
+			if step.WorkUnitID != "" {
+				unitID = step.WorkUnitID
+			}
+			if step.Status != "completed" || !step.VerificationRequired {
+				continue
+			}
+			found := false
+			for _, unit := range units {
+				if unit.ID != unitID {
+					continue
+				}
+				found = true
+				if unit.VerificationState == "passed" {
+					break
+				}
+				unit.StartedCursor, unit.FinishedCursor, err = workUnitEvidenceWindowTx(ctx, tx, runID, unit.ID)
+				if err != nil {
+					return err
+				}
+				block := planStepVerificationBlockTx(ctx, tx, tenant, runID, step, unit)
+				if block == nil {
+					if !inconsistentUnits[unit.ID] {
+						inconsistent = append(inconsistent, planVerificationBlock{stepID: step.StepID, step: step.Step, criterion: step.SuccessCriteria, state: "projection_inconsistent", blockers: "Step evidence is valid but its Work Unit is not verified; inspect the accepted projection rather than rerunning effects.", checks: -1})
+						inconsistentUnits[unit.ID] = true
+					}
+					break
+				}
+				blocks = append(blocks, *block)
+				break
+			}
+			if !found {
+				blocks = append(blocks, planVerificationBlock{stepID: step.StepID, step: step.Step, criterion: step.SuccessCriteria, state: "unavailable", blockers: "Required Work Unit is missing.", checks: -1})
+			}
+		}
+		if len(blocks) == 0 {
+			blocks = inconsistent
+		}
+		return &completionVerificationPreconditionError{&planVerificationPreconditionError{blocked: blocks}}
 	}
 	var uncertain int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_ledger
@@ -1216,3 +1279,25 @@ func (s *Store) RunRecoveryState(ctx context.Context, tenantID, runID string) (R
 	}
 	return snapshot, nil
 }
+
+// Both planning and completion diagnose a step through the same evidence window.
+// Completion retains its additional whole-Run and aggregate preconditions.
+func planStepVerificationBlockTx(ctx context.Context, tx *sql.Tx, tenant, runID string, step RunPlanStep, unit RunWorkUnit) *planVerificationBlock {
+	state, _, blockers, checks := workUnitEvidenceProjectionTx(ctx, tx, runID, unit.StartedCursor, unit.FinishedCursor, step.StepID)
+	if state == "passed" || step.ReusePriorVerification && checks == 0 {
+		return nil
+	}
+	block := &planVerificationBlock{stepID: step.StepID, step: step.Step, criterion: step.SuccessCriteria, state: state, blockers: blockers, checks: checks}
+	if checks == 0 && step.SourceStepID != "" && !step.ReusePriorVerification {
+		candidate := step
+		candidate.ReuseReason = "Eligibility probe only; Main must assess the prior observation."
+		block.priorReuseAvailable = validatePriorVerificationReuseTx(ctx, tx, tenant, runID, candidate) == nil
+	}
+	return block
+}
+
+type completionVerificationPreconditionError struct {
+	*planVerificationPreconditionError
+}
+
+func (*completionVerificationPreconditionError) CompletionPrecondition() bool { return true }

@@ -266,3 +266,27 @@ func TestAnswerBesideAHiddenFinishRunReachesTheTranscriptOnce(t *testing.T) {
 		t.Fatalf("assistant messages = %q, want the whole answer once", bodies)
 	}
 }
+
+func TestCommentaryStreamUpgradesInPlaceOnFinalAnswerFallbackAndSuffix(t *testing.T) {
+	model := NewController("", "", nil, "").model
+	model.width, model.height = 80, 24
+
+	streamed := "Analysis complete.\n1. Check logs\n2. Fix edge case"
+	model.updateInner(MsgStream{Content: streamed, Phase: llm.AssistantPhaseCommentary})
+	// turn.completed fallback emits the same text as FinalAnswer, then MsgAgentDone
+	// arrives with a Next/Verification suffix appended by finish_run.
+	model.updateInner(MsgStream{Content: streamed, Phase: llm.AssistantPhaseFinalAnswer})
+	finalWithSuffix := streamed + "\n\nNext: run go test"
+	model.updateInner(MsgAgentDone{Response: finalWithSuffix})
+
+	var bodies []string
+	for _, message := range model.messages {
+		if message.Role == "assistant" {
+			bodies = append(bodies, message.Content)
+		}
+	}
+	if len(bodies) != 1 || bodies[0] != finalWithSuffix {
+		t.Fatalf("assistant messages = %q (len=%d), want single upgraded answer %q", bodies, len(bodies), finalWithSuffix)
+	}
+}
+

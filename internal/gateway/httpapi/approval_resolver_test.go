@@ -816,3 +816,36 @@ func TestAnotherSessionsApprovalLeavesThisSessionsAnswerAlone(t *testing.T) {
 		t.Fatalf("a plain y with nothing waiting in session-b: handled=%v reply=%q status=%s err=%v", handled, reply, approvalStatus(), err)
 	}
 }
+
+func TestBareApprovalNaturalChinesePhrases(t *testing.T) {
+	ctx := context.Background()
+	for _, phrase := range []string{"允许", "仅本次允许", "本次允许", "通过"} {
+		daemon, store, identity, _, approval := newApprovalTestServer(t)
+		handled, reply, err := daemon.tryHandleBareApprovalReply(ctx, identity, phrase, "cli")
+		if err != nil || !handled {
+			t.Fatalf("%q: expected bare approval to be handled, got handled=%v reply=%q err=%v", phrase, handled, reply, err)
+		}
+		current, err := store.GetApprovalRequest(ctx, identity.TenantID, approval.ID)
+		if err != nil || current == nil || current.Status != "approved" {
+			t.Fatalf("%q: approval status = %+v, err = %v", phrase, current, err)
+		}
+	}
+
+	for _, phrase := range []string{"仅当前运行允许", "当前运行允许", "本次运行允许", "本轮允许"} {
+		decision, scope, shortcut, ok := parseBareApprovalReply(phrase)
+		if !ok || decision != "approved" || scope != "run" || shortcut != "" {
+			t.Fatalf("%q: got decision=%q scope=%q shortcut=%q ok=%v, want approved/run", phrase, decision, scope, shortcut, ok)
+		}
+	}
+
+	daemon, store, identity, _, approval := newApprovalTestServer(t)
+	handled, reply, err := daemon.tryHandleBareApprovalReply(ctx, identity, "不允许", "cli")
+	if err != nil || !handled {
+		t.Fatalf("不允许: expected bare rejection to be handled, got handled=%v reply=%q err=%v", handled, reply, err)
+	}
+	current, err := store.GetApprovalRequest(ctx, identity.TenantID, approval.ID)
+	if err != nil || current == nil || current.Status != "rejected" {
+		t.Fatalf("不允许: approval status = %+v, err = %v", current, err)
+	}
+}
+

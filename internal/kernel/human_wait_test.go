@@ -97,6 +97,27 @@ func TestHumanWaitResumedFinishLeavesOnlyFinalAnswer(t *testing.T) {
 	}
 }
 
+func TestHumanWaitResumePreservesCheckpointSystemPromptPrefix(t *testing.T) {
+	provider := &planEscalationProvider{}
+	agent := NewAgent(memory.NewMemoryManager(&mockStorage{}), &budgetClosureBackend{}, provider, "mutated-system-prompt", 4, 1, nil)
+	checkpoint := []llm.Message{
+		{Role: "system", Content: "original-checkpoint-system-prefix-for-kv-cache"},
+		{Role: "user", Content: "deploy service"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "pending-read", Function: "read_file", Args: `{"path":"target.go"}`}}},
+	}
+	ctx := WithLoopResumeMessages(context.Background(), checkpoint)
+	ctx = WithHumanWaitResume(ctx, HumanWaitResume{ToolCallID: "pending-read"})
+	if _, _, err := agent.RunConversation(ctx, "test", "cli", "Approved; continue the pending operation."); err != nil {
+		t.Fatal(err)
+	}
+	if len(provider.requests) == 0 || len(provider.requests[0].Messages) == 0 {
+		t.Fatal("expected provider request on human wait resume")
+	}
+	if got := provider.requests[0].Messages[0].Content; got != "original-checkpoint-system-prefix-for-kv-cache" {
+		t.Fatalf("resume system prompt = %q, want original checkpoint prefix preserved", got)
+	}
+}
+
 func TestHumanWaitDenialKeepsTypedDecisionMeaning(t *testing.T) {
 	envelope := packageToolError("write_file", deniedHumanWaitError{})
 	if envelope.ErrorCategory != "rejected" || envelope.ErrorCode != "approval_rejected" || envelope.EffectState != "not_dispatched" || envelope.Retryability != "user_decision" {

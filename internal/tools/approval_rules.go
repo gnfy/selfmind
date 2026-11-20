@@ -223,6 +223,9 @@ func approvalCommandPrefix(toolName string, args map[string]interface{}) (string
 				return "", false
 			}
 		} else if strings.HasPrefix(trimmed, "-") {
+			if _, ok := observationGlobalBoolFlags[tokens[0]][trimmed]; ok {
+				continue
+			}
 			// Stop before flags: `git -C /elsewhere status` must not become a
 			// rule that also covers `git -C /anywhere status`.
 			break

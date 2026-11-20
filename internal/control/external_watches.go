@@ -700,8 +700,15 @@ func (s *Store) RecordExternalWatchCheck(ctx context.Context, tenantID, id, outp
 	nextInterval := baseInterval
 	if previousHash != "" && previousHash == hash {
 		nextInterval = currentInterval * 2
-		if nextInterval > 60 {
-			nextInterval = 60
+		maxBackoff := baseInterval * 4
+		if maxBackoff < 60 {
+			maxBackoff = 60
+		}
+		if nextInterval > maxBackoff {
+			nextInterval = maxBackoff
+		}
+		if nextInterval < baseInterval {
+			nextInterval = baseInterval
 		}
 	}
 	now := time.Now()

@@ -481,3 +481,158 @@ func TestWorkContinuityHintsBoundHistoricalFactsWithoutSelectingWork(t *testing.
 		})
 	}
 }
+
+func TestHotCompletedRunToolReceiptsInjectedOnSameTaskFollowUp(t *testing.T) {
+	ctx := context.Background()
+	store := controltest.NewStore(t)
+	owner, err := store.ResolveOrCreateAccount(ctx, "default", "cli", "owner-hot", "Owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.CreateTask(ctx, control.TaskCreate{TenantID: owner.TenantID, PersonID: owner.PersonID, Title: "PR check", Channel: "cli"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := store.StartRun(ctx, task, "cli", "check PR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := json.Marshal([]llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_1", Function: "read_file", Args: `{"path":"RELEASE.md"}`}}},
+		{Role: "tool", ToolCallID: "call_1", Content: "PR #347 merged into main at commit 8f2b1c"},
+	})
+	if err := store.SaveLoopCheckpoint(ctx, control.LoopCheckpointRecord{
+		TenantID: owner.TenantID, PersonID: owner.PersonID, TaskID: task.ID, RunID: prior.ID,
+		Iteration: 2, Outcome: "complete_turn", Snapshot: snapshot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishRun(ctx, owner.TenantID, prior.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	followUp, err := store.StartRun(ctx, task, "cli", "create pre-release tag based on that PR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Control: store}
+	selected := server.coordinator().selectedTaskRuntimeContextWithMode(ctx, task, followUp, nil, "cli", "cli", "create pre-release tag based on that PR", attachContextFull, nil)
+	if len(selected.PriorToolReceipts) != 1 || !strings.Contains(selected.PriorToolReceipts[0].Excerpt, "PR #347 merged") {
+		t.Fatalf("expected hot completed run tool receipts on same-task follow-up, got: %+v", selected.PriorToolReceipts)
+	}
+}
+
+func TestHotCompletedRunToolReceiptsInjectedOnSameChannelFreshRootTask(t *testing.T) {
+	ctx := context.Background()
+	store := controltest.NewStore(t)
+	owner, err := store.ResolveOrCreateAccount(ctx, "default", "feishu", "owner-channel-hot", "Owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorTask, err := store.CreateTask(ctx, control.TaskCreate{TenantID: owner.TenantID, PersonID: owner.PersonID, Title: "Inspect cluster", Channel: "oc_chat_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorRun, err := store.StartRun(ctx, priorTask, "oc_chat_1", "check pod status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _ := json.Marshal([]llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_k8s", Function: "terminal", Args: `{"command":"kubectl get pods -n prod"}`}}},
+		{Role: "tool", ToolCallID: "call_k8s", Content: "api-server-7d9c8b 0/1 CrashLoopBackOff"},
+	})
+	if err := store.SaveLoopCheckpoint(ctx, control.LoopCheckpointRecord{
+		TenantID: owner.TenantID, PersonID: owner.PersonID, TaskID: priorTask.ID, RunID: priorRun.ID,
+		Iteration: 2, Outcome: "complete_turn", Snapshot: snapshot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishRun(ctx, owner.TenantID, priorRun.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next turn on the same IM channel starts a fresh root task (attachContextNone)
+	// because the prior run already completed ("done"). It should still inherit the
+	// hot completed run's tool receipts on the same channel without leaking across channels.
+	freshTask, err := store.CreateTask(ctx, control.TaskCreate{TenantID: owner.TenantID, PersonID: owner.PersonID, Title: "Check logs of that pod", Channel: "oc_chat_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshRun, err := store.StartRun(ctx, freshTask, "oc_chat_1", "check logs of that crashing pod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Control: store}
+	selected := server.coordinator().selectedTaskRuntimeContextWithMode(ctx, freshTask, freshRun, nil, "feishu", "oc_chat_1", "check logs of that crashing pod", attachContextNone, nil)
+	if len(selected.PriorToolReceipts) != 1 || !strings.Contains(selected.PriorToolReceipts[0].Excerpt, "CrashLoopBackOff") {
+		t.Fatalf("expected hot completed run tool receipts on same-channel fresh root task, got: %+v", selected.PriorToolReceipts)
+	}
+
+	// Different channel must not inherit the receipt.
+	otherChannelSelected := server.coordinator().selectedTaskRuntimeContextWithMode(ctx, freshTask, freshRun, nil, "feishu", "oc_chat_other", "check logs", attachContextNone, nil)
+	// Note: selected.Channel falls back to freshTask.LastChannel if channel arg is empty,
+	// here channel arg is "oc_chat_other".
+	if len(otherChannelSelected.PriorToolReceipts) != 0 {
+		t.Fatalf("different channel must not inherit hot completed run tool receipts, got: %+v", otherChannelSelected.PriorToolReceipts)
+	}
+	if err := store.FinishRun(ctx, owner.TenantID, freshRun.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conflicting work_key on the same channel must NOT inherit the prior ticket's receipts,
+	// whereas a matching work_key (e.g. Stage 1 -> Stage 2) MUST inherit them.
+	stage1Task, err := store.CreateTask(ctx, control.TaskCreate{TenantID: owner.TenantID, PersonID: owner.PersonID, Title: "RUQX-1641 段1", Channel: "oc_chat_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage1Run, err := store.StartRun(ctx, stage1Task, "oc_chat_1", "执行 RUQX-1641 段1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage1Snap, _ := json.Marshal([]llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call_pr", Function: "terminal", Args: `{"command":"gh pr view 539"}`}}},
+		{Role: "tool", ToolCallID: "call_pr", Content: "PR #539 headRefOid=f2e2f638df5e"},
+	})
+	if err := store.SaveLoopCheckpoint(ctx, control.LoopCheckpointRecord{
+		TenantID: owner.TenantID, PersonID: owner.PersonID, TaskID: stage1Task.ID, RunID: stage1Run.ID,
+		Iteration: 2, Outcome: "complete_turn", Snapshot: stage1Snap,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveHandoff(ctx, control.Handoff{
+		ID: "handoff_run_" + stage1Run.ID, TaskID: stage1Task.ID, Summary: "RUQX-1641 段1 completed, PR #539 ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishRun(ctx, owner.TenantID, stage1Run.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	otherTicketTask, err := store.CreateTask(ctx, control.TaskCreate{TenantID: owner.TenantID, PersonID: owner.PersonID, Title: "RUQX-1643", Channel: "oc_chat_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTicketRun, err := store.StartRun(ctx, otherTicketTask, "oc_chat_1", "创建仓库 工单 RUQX-1643")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTicketSelected := server.coordinator().selectedTaskRuntimeContextWithMode(ctx, otherTicketTask, otherTicketRun, nil, "feishu", "oc_chat_1", "创建仓库 工单 RUQX-1643", attachContextNone, nil)
+	if len(otherTicketSelected.PriorToolReceipts) != 0 {
+		t.Fatalf("conflicting ticket RUQX-1643 must not inherit RUQX-1641 receipts: %+v", otherTicketSelected.PriorToolReceipts)
+	}
+	if err := store.FinishRun(ctx, owner.TenantID, otherTicketRun.ID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	stage2Task, err := store.CreateTask(ctx, control.TaskCreate{TenantID: owner.TenantID, PersonID: owner.PersonID, Title: "RUQX-1641 段2", Channel: "oc_chat_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage2Run, err := store.StartRun(ctx, stage2Task, "oc_chat_1", "执行 RUQX-1641 段2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage2Selected := server.coordinator().selectedTaskRuntimeContextWithMode(ctx, stage2Task, stage2Run, nil, "feishu", "oc_chat_1", "执行 RUQX-1641 段2", attachContextNone, nil)
+	if len(stage2Selected.PriorToolReceipts) != 1 || !strings.Contains(stage2Selected.PriorToolReceipts[0].Excerpt, "PR #539") || !strings.Contains(stage2Selected.Summary, "RUQX-1641 段1 completed") {
+		t.Fatalf("same ticket RUQX-1641 段2 must inherit Stage 1 receipts and handoff summary, got receipts=%+v summary=%q", stage2Selected.PriorToolReceipts, stage2Selected.Summary)
+	}
+}

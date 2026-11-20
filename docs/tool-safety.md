@@ -2262,8 +2262,10 @@ Historical approval contracts may reuse their earlier class grants. It uses a co
 return APPROVE, DENY, or ESCALATE.
 
 The judge receives typed `RunIntentSnapshot` evidence: the person's original
-request, the complete preceding proposal within a bounded quotation budget,
-and ordered later corrections. Workspace/source/work-key facts remain separate;
+request, the proposal attributed to its exact parent Run within a bounded
+quotation budget, and ordered later corrections. Channel adjacency never creates
+an accepted offer for independent work. A frozen accepted quotation is not
+reconstructed from a later final reply. Workspace/source/work-key facts remain separate;
 task summaries and system wake-ups are not human authorization. New version-3
 snapshots do not infer permissions or prohibitions with word lists, sentence
 splitting, or operation-class matching. Main follows the person's constraints.
@@ -2347,6 +2349,36 @@ bundle and at most six ancestor quotations. Omitted evidence, including overflow
 or unavailable ancestry, is marked incomplete at collection and prompt building.
 A partial bundle cannot yield automatic model approval: escalation identifies
 the missing context instead of silently ignoring a trailing restriction.
+
+Version-4 intent snapshots add answered clarifications as a separate dynamic
+evidence overlay. Only the same person's exact Run ancestry with matching
+workspace and execution roots is eligible (at most eight Runs). Up to six
+answered exchanges share a separate 16 KiB budget; omitted answers, unreadable
+state, or a broken/deep lineage mark evidence incomplete. Question and options
+are assistant context; only the resolved answer is the person's quotation
+(`clarify_answer:N`). Content confirmation does not itself grant publication or
+execution permission. Every dispatch refreshes answers through the existing
+intent guard, so a later restriction invalidates cached and in-flight decisions.
+Answer order comes from durable event cursors, not second-resolution timestamps
+or question creation order; missing order evidence remains incomplete.
+The original snapshot stays immutable, approval modes and hard floors still
+apply, and no durable grant is created. Unknown frozen versions require human
+review rather than reinterpretation as a new request.
+
+File-tool paths are literal. The reserved shell placeholder `$SELFMIND_RUN_TMP`
+(or `${SELFMIND_RUN_TMP}`) in a path segment is rejected during argument
+preparation, before approval or execution, including nested batch reads and
+patch move destinations. Other literal dollar signs remain legal. The server
+does not expand environment variables in file paths.
+
+Plan updates and completion rejection diagnose required checks through the same
+per-step evidence projection. Final completion also retains its aggregate,
+unfinished-work and unknown-effect checks. A stale diagnostic names the observed
+mutation path, timestamp and tool call when available. Omitting
+`local_dependencies` conservatively tracks all workspace changes; `target` alone
+never declares inputs. Explicit `local_dependencies: []` is appropriate only for
+a check that actually reads no workspace files. A changed input requires fresh
+verification, not a weaker dependency declaration to make old evidence pass.
 
 - APPROVE from smart triage may reuse a decision only within the same Run for
   identical action arguments, authorization evidence, and execution environment.

@@ -16,6 +16,11 @@ type RunExecutionState struct {
 }
 
 type runExecutionStateKey struct{}
+type tailPlanStepCompleterKey struct{}
+
+// TailPlanStepCompleter patches the final in-progress plan step to completed in
+// durable storage and returns the raw update_plan receipt JSON.
+type TailPlanStepCompleter func(ctx context.Context, stepID string) (string, error)
 
 func NewRunExecutionState() *RunExecutionState { return &RunExecutionState{} }
 
@@ -24,6 +29,31 @@ func WithRunExecutionState(ctx context.Context, state *RunExecutionState) contex
 		return ctx
 	}
 	return context.WithValue(ctx, runExecutionStateKey{}, state)
+}
+
+func ensureRunExecutionState(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if state, _ := ctx.Value(runExecutionStateKey{}).(*RunExecutionState); state != nil {
+		return ctx
+	}
+	return WithRunExecutionState(ctx, NewRunExecutionState())
+}
+
+func WithTailPlanStepCompleter(ctx context.Context, completer TailPlanStepCompleter) context.Context {
+	if ctx == nil || completer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, tailPlanStepCompleterKey{}, completer)
+}
+
+func tailPlanStepCompleterFromContext(ctx context.Context) TailPlanStepCompleter {
+	if ctx == nil {
+		return nil
+	}
+	completer, _ := ctx.Value(tailPlanStepCompleterKey{}).(TailPlanStepCompleter)
+	return completer
 }
 
 func UpdateRunExecutionPlan(ctx context.Context, version int, stepID string) {

@@ -70,6 +70,9 @@ func (s *Store) ResolveVerificationBinding(ctx context.Context, tenant, runID st
 			if b.Target == "" {
 				b.Target = old.Target
 			}
+			if b.Reason == "" && p.Evidence.Status != "succeeded" {
+				b.Reason = "retry after previous check failed"
+			}
 
 			if b.StepID == "" {
 				b.StepID = old.StepID
@@ -169,7 +172,9 @@ func (s *Store) ResolveVerificationBinding(ctx context.Context, tenant, runID st
 				if b.StepID == "" {
 					return nil, nil
 				}
-				return nil, fmt.Errorf("declare an observable plan criterion before binding verification to step %s", step.StepID)
+				if strings.TrimSpace(b.Criterion) == "" {
+					b.Criterion = strings.TrimSpace(step.Step)
+				}
 			}
 			if b.Criterion == "" {
 				b.Criterion = step.SuccessCriteria

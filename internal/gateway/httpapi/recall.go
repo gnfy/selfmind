@@ -407,6 +407,14 @@ func (e *RecallEngine) selectRecall(ctx context.Context, tenantID, personID, wor
 		query.ExcludeWorkKeys = append(query.ExcludeWorkKeys, e.workLineKey(ctx, tenantID, kernel.SessionRunKeyPrefix+id))
 	}
 
+	return e.selectRecallCandidates(ctx, query, rawTerms, expansion, expansionStarted, stats)
+}
+
+// Selection consumes an optional worker result only when it is already ready.
+// Keeping this phase separate lets ready and pending results exercise the same
+// source, dedupe, budget and notification path without scheduler assumptions.
+func (e *RecallEngine) selectRecallCandidates(ctx context.Context, query RecallQuery, rawTerms []string, expansion <-chan recallExpansionResult, expansionStarted time.Time, stats RecallStats) ([]kernel.RecallSlice, RecallStats) {
+	var slices []kernel.RecallSlice
 	// Dedupe by work line: keep the best hit per task/session, preferring the
 	// richer source (label card over raw session fragment), then higher score.
 	best := map[string]RecallHit{}
@@ -418,7 +426,7 @@ func (e *RecallEngine) selectRecall(ctx context.Context, tenantID, personID, wor
 				continue
 			}
 			for _, hit := range hits {
-				key := e.workLineKey(ctx, tenantID, hit.WorkKey)
+				key := e.workLineKey(ctx, query.TenantID, hit.WorkKey)
 				if query.excludesWorkKey(key) {
 					continue
 				}

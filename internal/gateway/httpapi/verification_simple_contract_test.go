@@ -85,4 +85,20 @@ func TestMinimalVerificationKeepsDurableObligation(t *testing.T) {
 	if err := store.ValidateRunCompletion(ctx, identity.TenantID, run.ID); err != nil {
 		t.Fatal(err)
 	}
+	// When replaces points to a command observation and step_id is explicitly provided, verify binds to step_id without failing replacement validation.
+	cmdRaw, _ := json.Marshal(map[string]interface{}{"evidence": map[string]interface{}{
+		"kind": "command", "tool_name": "terminal", "tool_call_id": "cmd-obs", "status": "succeeded",
+		"started_at_unix_nano": 5, "finished_at_unix_nano": 6,
+		"command": map[string]interface{}{"command": "ls", "cwd": cwd},
+	}})
+	if _, err := store.AppendEvent(ctx, control.Event{RunID: run.ID, Type: "evidence.recorded", Payload: cmdRaw}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "reopen", []control.RunPlanStepInput{{StepID: stepID, Status: "in_progress"}}); err != nil {
+		t.Fatal(err)
+	}
+	fromCmdObs, err := check("from-cmd-obs", map[string]interface{}{"step_id": stepID, "replaces": "cmd-obs", "reason": "upgrade command observation to step check"})
+	if err != nil || len(fromCmdObs.Evidence) != 1 || fromCmdObs.Evidence[0].Command.Binding.StepID != stepID || fromCmdObs.Evidence[0].Command.Binding.Replaces != "" {
+		t.Fatalf("verify with step_id and command observation replaces failed: %+v / %v", fromCmdObs, err)
+	}
 }

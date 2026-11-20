@@ -5,7 +5,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-version="${1:-0.1.0-beta.1}"
+version="${1:-0.1.0-beta.34}"
 # Optional second argument: comma-separated npm platform ids to build, stage,
 # and pack (default: all four). CI passes only the platform it actually
 # installs — the other cross-compiled binaries were never used by the smoke —

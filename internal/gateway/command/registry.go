@@ -72,6 +72,7 @@ var entries = []Entry{
 	{Name: "/approvals", Usage: "/approvals [grants|revoke <n>]", Summary: "List pending approvals; grants lists remembered classes and revoke withdraws one.", SyncControl: true, Scope: Gateway},
 	{Name: "/approve", Usage: "/approve <n|id|all> [run]", Summary: "Approve a pending action; run is available only when the request offers run-local reuse.", SyncControl: true, Scope: Gateway},
 	{Name: "/reject", Usage: "/reject <n|id|all>", Summary: "Reject a pending action (or all of them).", SyncControl: true, Scope: Gateway},
+	{Name: "/answer", Usage: "/answer <clarify_id> <answer>", Summary: "Answer one exact pending question.", SyncControl: true, Scope: Gateway},
 	{Name: "/mode", Usage: "/mode [on-request|read-only|auto-edit|full-auto|smart]", Summary: "Show or set your approval mode.", SyncControl: true, Scope: Gateway},
 	{Name: "/tools", Usage: "/tools readonly [<server>/<tool> on|off]", Summary: "List MCP tools marked read-only, or mark or unmark one exact MCP tool for yourself.", SyncControl: true, Scope: Gateway},
 	{Name: "/stop", Usage: "/stop [n|run_id]", Summary: "Cancel the active run; with a number, clear that attention item without running it.", SyncControl: true, Scope: Gateway},

@@ -478,6 +478,16 @@ func TestSkillCuratorCreateUsesResourceAndCJKTokenBudgets(t *testing.T) {
 	if withoutResources.Mode != kernel.SkillDeliveryModeFull || withResources.Mode != kernel.SkillDeliveryModePaged {
 		t.Fatalf("resource reserve was not part of exact CREATE budget: without=%+v with=%+v", withoutResources, withResources)
 	}
+
+	frontierRuntime := kernel.RuntimeContextBudgetForContextTokens(256000)
+	frontierCurator := curatedSkillRuntimeBudget(256000)
+	if frontierRuntime.SkillMainBytes != 24*1024 || frontierCurator.SkillMainBytes != 8*1024 || frontierCurator.SkillMainTokens != 2048 {
+		t.Fatalf("curator budget must stay portable (8 KiB / 2048 tokens) while frontier runtime allows 24 KiB: runtime=%+v curator=%+v", frontierRuntime, frontierCurator)
+	}
+	smallCurator := curatedSkillRuntimeBudget(64000)
+	if smallCurator.SkillMainBytes >= frontierCurator.SkillMainBytes || smallCurator.SkillMainTokens >= frontierCurator.SkillMainTokens {
+		t.Fatalf("smaller context window must still tighten curator budget: %+v", smallCurator)
+	}
 }
 
 func TestSkillCuratorPagedLegacyPatchAllowsOnlyNonGrowth(t *testing.T) {

@@ -24,6 +24,9 @@ func atomicWriteBytes(path string, data []byte, defaultMode os.FileMode) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 
 	tmp, err := os.CreateTemp(dir, ".selfmind-write-*")
 	if err != nil {

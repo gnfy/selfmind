@@ -427,6 +427,7 @@ func (c *ContextEngine) truncateMessages(ctx context.Context, messages []llm.Mes
 	if c.countMessages(messages) <= max {
 		return messages
 	}
+	beforeMessages := messages
 
 	if sp := c.summarizer(); sp != nil && len(messages) > compactionTailTurns+1 && c.countMessages(messages) > c.summaryThreshold {
 		beforeTokens := c.countMessages(messages)
@@ -448,7 +449,28 @@ func (c *ContextEngine) truncateMessages(ctx context.Context, messages []llm.Mes
 		}
 	}
 
-	return c.trimContext(ctx, messages, max)
+	return ensureActiveSkillRetained(ctx, beforeMessages, c.trimContext(ctx, messages, max))
+}
+
+func ensureActiveSkillRetained(ctx context.Context, before, after []llm.Message) []llm.Message {
+	if len(after) == 0 || after[0].Role != "system" {
+		return after
+	}
+	bundle, ok := RuntimeContextBundleFromContext(ctx)
+	if !ok || bundle.ActiveSkill == nil || bundle.ActiveSkill.DeliveryContractVersion <= 0 {
+		return after
+	}
+	if strings.Contains(after[0].Content, activeSkillPromptBegin) ||
+		strings.Contains(after[0].Content, "earlier work unit's Active Skill context has expired") {
+		return after
+	}
+	if !activeSkillDeliveredInToolMessages(before, bundle.ActiveSkill) ||
+		activeSkillDeliveredOrExpiredInToolMessages(after, bundle.ActiveSkill) {
+		return after
+	}
+	out := append([]llm.Message(nil), after...)
+	out[0].Content = strings.TrimRight(out[0].Content, "\n") + "\n\n" + strings.TrimRight(bundle.ActiveSkill.Prompt(bundle.Budget.SkillMainBytes), "\n")
+	return out
 }
 
 // RecoverMessages rebuilds a materially smaller request after the provider
@@ -490,7 +512,7 @@ func (c *ContextEngine) RecoverMessagesCtx(ctx context.Context, messages []llm.M
 		target = max
 	}
 	out = c.trimContext(ctx, out, target)
-	return out
+	return ensureActiveSkillRetained(ctx, messages, out)
 }
 
 // summarizer returns the provider used for compaction, or nil when none is

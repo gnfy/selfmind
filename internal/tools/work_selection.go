@@ -62,7 +62,7 @@ func (t *WorkSelectTool) Execute(args map[string]interface{}) (string, error) {
 	}
 	action := strings.ToLower(strings.TrimSpace(taskStringArg(args, "action")))
 	if action != "observe" && action != "resume" {
-		return "", fmt.Errorf("action must be observe or resume")
+		return "", fmt.Errorf("action must be observe or resume (to read a historical run's details without selecting it, call work_inspect)")
 	}
 	targetRunID := strings.TrimSpace(taskStringArg(args, "run_id"))
 	if targetRunID == "" || targetRunID == scope.RunID {
@@ -101,6 +101,9 @@ func (t *WorkSelectTool) Execute(args map[string]interface{}) (string, error) {
 		return "", fmt.Errorf("clarify_id and answer are only valid when action is resume")
 	}
 	if action == "resume" {
+		if srcKey, dstKey, conflict := t.store.CheckContinuationWorkKeyConflict(ctx, scope.ControlTenantID, scope.RunID, target.ID); conflict {
+			return "", workKeyMismatchError(target, srcKey, dstKey)
+		}
 		resumable, candidates, err := runIsResumable(ctx, t.store, scope.ControlTenantID, scope.PersonID, target)
 		if err != nil {
 			return "", err
@@ -250,6 +253,7 @@ func (t *WorkSelectTool) directContinuationResult(ctx context.Context, tenantID,
 	if claimed == nil {
 		return "", fmt.Errorf("claimed continuation run is unavailable")
 	}
+	UpdateExecutionScopeTaskID(claimed.ID, claimed.TaskID)
 	committed := map[string]interface{}{
 		"action": "resume", "run_id": targetRunID, "thread_id": claimed.TaskID, "commit_mode": "direct",
 	}
@@ -275,7 +279,8 @@ func (t *WorkSelectTool) directContinuationResult(ctx context.Context, tenantID,
 		plan = make([]planStepView, 0, len(current.Steps))
 		for _, step := range current.Steps {
 			plan = append(plan, planStepView{StepID: step.StepID, Step: step.Step, Status: step.Status,
-				SuccessCriteria: step.SuccessCriteria, VerificationRequired: step.VerificationRequired})
+				SuccessCriteria: step.SuccessCriteria, VerificationRequired: step.VerificationRequired,
+				WorkUnitID: step.WorkUnitID, WorkUnit: step.WorkUnit})
 		}
 		currentPlan, planVersion = plan, current.Version
 		// The client shows what an explicit resume shows: each cancellation's
@@ -324,6 +329,26 @@ func (t *WorkSelectTool) directContinuationResult(ctx context.Context, tenantID,
 			return "", err
 		}
 		retainedSkill = active != nil
+		if active != nil && active.ActivationSource == "continuation" && strings.TrimSpace(active.DeliveredMain) != "" {
+			resume += "\n\n[Active Skill inherited from continued run: " + active.SkillName + "]\n" + active.DeliveredMain
+			if viewed := t.inheritedSkillViewedSections(ctx, tenantID, personID, claimed.TaskID, targetRunID, active); viewed != "" {
+				resume += "\n\n[Previously viewed Skill sections in continued run: " + active.SkillName + "]\n" + viewed
+			}
+		}
+	}
+	var workUnits []PlanWorkUnitIdentity
+	if units, err := t.store.ListRunWorkUnits(ctx, tenantID, claimed.ID); err == nil {
+		for _, u := range units {
+			if u.PlanStatus == "" {
+				continue
+			}
+			workUnits = append(workUnits, PlanWorkUnitIdentity{
+				ID:         u.ID,
+				Sequence:   u.Sequence,
+				Goal:       u.GoalDigest,
+				PlanStatus: u.PlanStatus,
+			})
+		}
 	}
 	// Keep derived references last, after canonical Plan identities. This also
 	// preserves historical replay's first-occurrence identity binding.
@@ -338,12 +363,14 @@ func (t *WorkSelectTool) directContinuationResult(ctx context.Context, tenantID,
 		RunID               string                    `json:"run_id"`
 		Status              string                    `json:"status"`
 		ThreadID            string                    `json:"thread_id"`
+		WorkUnits           []PlanWorkUnitIdentity    `json:"work_units,omitempty"`
 		ClosureFacts        verification.ClosureFacts `json:"closure_facts"`
 		ExecutionRunID      string                    `json:"execution_run_id"`
 	}{
 		Action: "resume", ActiveSkillRetained: retainedSkill, CommitMode: "direct",
 		Message: "This turn now continues the selected run in the same execution scope. Use the resume context, do the remaining work here, keep the completed steps when you call update_plan, and finish with the real result rather than an acknowledgement.",
 		Plan:    currentPlan, PlanVersion: planVersion, ResumeContext: resume, RunID: targetRunID, Status: "committed", ThreadID: claimed.TaskID,
+		WorkUnits:    workUnits,
 		ClosureFacts: snapshot.ClosureFacts, ExecutionRunID: claimed.ID,
 	})
 	return string(encoded), nil
@@ -355,6 +382,8 @@ type planStepView struct {
 	Status               string `json:"status"`
 	SuccessCriteria      string `json:"success_criteria,omitempty"`
 	VerificationRequired bool   `json:"verification_required,omitempty"`
+	WorkUnitID           string `json:"work_unit_id,omitempty"`
+	WorkUnit             bool   `json:"work_unit,omitempty"`
 }
 
 // inheritedPlanSteps prefers the durable run plan; runs recorded before the
@@ -486,6 +515,114 @@ func (t *WorkSelectTool) resumeContext(ctx context.Context, tenantID, personID, 
 	return sb.String(), nil
 }
 
+func (t *WorkSelectTool) inheritedSkillViewedSections(ctx context.Context, tenantID, personID, threadID, resumesRunID string, active *control.SkillActivation) string {
+	return InheritedSkillViewedSections(ctx, t.store, tenantID, personID, threadID, resumesRunID, active)
+}
+
+// InheritedSkillViewedSections reconstructs the level-two sections (or full
+// body if small enough) that ancestor runs in the continuation chain already
+// loaded via skill_view for the same active paged Skill version, bounded to
+// maxSkillViewPageBytes (8 KiB).
+func InheritedSkillViewedSections(ctx context.Context, store *control.Store, tenantID, personID, threadID, resumesRunID string, active *control.SkillActivation) string {
+	if store == nil || active == nil || active.DeliveryMode != kernel.SkillDeliveryModePaged {
+		return ""
+	}
+	version, err := store.GetSkillVersion(ctx, active.ControlTenantID, active.SkillKey, active.VersionHash)
+	if err != nil || version == nil || strings.TrimSpace(version.ContentBody) == "" {
+		return ""
+	}
+	var runChain []string
+	seenRuns := map[string]bool{}
+	currentRunID := strings.TrimSpace(resumesRunID)
+	for hop := 0; hop < 16 && currentRunID != "" && !seenRuns[currentRunID]; hop++ {
+		seenRuns[currentRunID] = true
+		runChain = append(runChain, currentRunID)
+		parent, err := store.GetRun(ctx, tenantID, currentRunID)
+		if err != nil || parent == nil {
+			break
+		}
+		currentRunID = strings.TrimSpace(parent.ResumesRunID)
+	}
+	viewedFullBody := false
+	var orderedSections []string
+	seenSections := map[string]bool{}
+	collectViewed := func(events []control.Event, skipSeenRuns bool) {
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i].Type != "skill.viewed" {
+				continue
+			}
+			if skipSeenRuns && seenRuns[strings.TrimSpace(events[i].RunID)] {
+				continue
+			}
+			var payload struct {
+				Name        string `json:"name"`
+				VersionHash string `json:"version_hash"`
+				FilePath    string `json:"file_path"`
+				Section     string `json:"section"`
+			}
+			if json.Unmarshal(events[i].Payload, &payload) != nil {
+				continue
+			}
+			if payload.VersionHash != "" && payload.VersionHash != active.VersionHash {
+				continue
+			}
+			if payload.Name != "" && kernel.SanitizeSkillName(payload.Name) != kernel.SanitizeSkillName(active.SkillName) {
+				continue
+			}
+			if strings.TrimSpace(payload.FilePath) != "" {
+				continue
+			}
+			sec := strings.TrimSpace(payload.Section)
+			if sec == "" {
+				viewedFullBody = true
+				continue
+			}
+			key := strings.ToLower(sec)
+			if !seenSections[key] {
+				seenSections[key] = true
+				orderedSections = append(orderedSections, sec)
+			}
+		}
+	}
+	if strings.TrimSpace(threadID) != "" {
+		if taskEvents, err := store.ListTaskEventsByType(ctx, tenantID, personID, threadID, "skill.viewed", 100); err == nil {
+			collectViewed(taskEvents, true)
+		}
+	}
+	for idx := len(runChain) - 1; idx >= 0; idx-- {
+		events, err := store.ListRunEvents(ctx, tenantID, personID, threadID, runChain[idx], 100)
+		if err != nil {
+			continue
+		}
+		collectViewed(events, false)
+	}
+	if viewedFullBody {
+		body := strings.TrimSpace(kernel.SkillInstructionBody(version.ContentBody))
+		if len(body) <= maxSkillViewPageBytes {
+			return body
+		}
+	}
+	var blocks []string
+	totalBytes := 0
+	for _, sec := range orderedSections {
+		page, ok := kernel.SkillSectionPage(version.ContentBody, sec)
+		page = strings.TrimSpace(page)
+		if !ok || page == "" {
+			continue
+		}
+		sep := 0
+		if len(blocks) > 0 {
+			sep = 2
+		}
+		if totalBytes+sep+len(page) > maxSkillViewPageBytes {
+			break
+		}
+		blocks = append(blocks, page)
+		totalBytes += sep + len(page)
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
 func writeResumeList(sb *strings.Builder, label string, values []string) {
 	if len(values) == 0 {
 		return
@@ -535,7 +672,7 @@ func notResumableRun(target *control.Run, candidates []control.Run) error {
 		status = "settled"
 	}
 	message := fmt.Sprintf("Run %s is %s; it has nothing left to resume.", target.ID, status)
-	hint := "Do not retry resume for this run. Do the requested work in the current run; for that run's outcome or files, use work_inspect or work_select with action observe."
+	hint := "Do not retry resume for this run. Do the requested work directly in the current run; for that run's outcome or files, use work_inspect (do not call work_select with action observe when executing new work in the current run)."
 	for _, candidate := range candidates {
 		if candidate.ID != target.ID {
 			message = fmt.Sprintf("Run %s is %s; the resumable run of the same work is %s.", target.ID, status, candidate.ID)
@@ -545,4 +682,11 @@ func notResumableRun(target *control.Run, candidates []control.Run) error {
 	}
 	return newStableToolRecoveryError(errors.New(message), "work_run_not_resumable", "invalid_input", message, hint,
 		"preparation", "different_strategy", "not_dispatched", false, "continue_in_current_run", "work_inspect")
+}
+
+func workKeyMismatchError(target *control.Run, sourceKey, targetKey string) error {
+	message := fmt.Sprintf("Run %s belongs to %s, which conflicts with the current request's work key %s; cross-ticket resume is not allowed.", target.ID, targetKey, sourceKey)
+	hint := fmt.Sprintf("Do not resume run %s. Execute the requested work for %s directly in the current run (use update_plan and normal execution tools in the current run).", target.ID, sourceKey)
+	return newStableToolRecoveryError(errors.New(message), "work_key_mismatch", "invalid_input", message, hint,
+		"preparation", "different_strategy", "not_dispatched", false, "continue_in_current_run", "update_plan")
 }

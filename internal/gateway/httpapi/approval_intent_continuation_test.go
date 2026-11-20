@@ -229,3 +229,43 @@ func TestUserContinuationInheritsParentGoalSummaryAndHandoffOffer(t *testing.T) 
 		t.Fatalf("PriorAssistantOffer = %q, want parent handoff offer", got.PriorAssistantOffer)
 	}
 }
+
+func TestUserContinuationInheritsParentFinalAssistantResponseAcrossInterveningTurn(t *testing.T) {
+	d, store, identity, task, _ := newApprovalTestServer(t)
+	ctx := context.Background()
+	parent, err := store.StartRun(ctx, task, "cli", "Full multi-phase goal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentIntent := runIntentSnapshot(api.MessageRequest{Content: "Full multi-phase goal"}, task, parent, nil)
+	if _, err := store.AppendEvent(ctx, control.Event{TaskID: task.ID, RunID: parent.ID, Type: "run.started", Payload: mustJSON(map[string]interface{}{"approval_intent": persistedApprovalIntent{Version: 3, Snapshot: parentIntent}})}); err != nil {
+		t.Fatal(err)
+	}
+	parentOffer := "Here is the detailed Phase 2 plan: modify internal/ui/components/approval_prompt.go and run tests. Reply '好的，开始' to proceed."
+	if _, err := store.AppendEvent(ctx, control.Event{TaskID: task.ID, RunID: parent.ID, Type: "run.finished", Payload: mustJSON(map[string]interface{}{
+		"status": "waiting_user",
+		"outcome": map[string]interface{}{
+			"final_response": parentOffer,
+		},
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishRun(ctx, identity.TenantID, parent.ID, "waiting_user"); err != nil {
+		t.Fatal(err)
+	}
+	childTask, err := store.CreateTask(ctx, control.TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, Title: "好的，开始", Channel: "cli"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := store.StartRun(ctx, childTask, "cli", "好的，开始")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.ResumesRunID = parent.ID
+	childIntent := runIntentSnapshot(api.MessageRequest{Content: "好的，开始"}, childTask, child, nil)
+	childIntent.PriorAssistantOffer = "Unrelated intervening assistant reply"
+	got := d.coordinator().continuationApprovalIntent(ctx, identity, child, childIntent)
+	if !strings.Contains(got.PriorAssistantOffer, parentOffer) {
+		t.Fatalf("PriorAssistantOffer = %q, want parent final_response %q", got.PriorAssistantOffer, parentOffer)
+	}
+}

@@ -497,3 +497,21 @@ func TestPostCompletionCheckReplacementAndRunCompletionProjection(t *testing.T) 
 		t.Fatalf("ResolveConditionAssessments failed after post-completion replacement: proj=%+v err=%v", proj, err)
 	}
 }
+
+func TestVerificationBindsStepWithoutDeclaredSuccessCriteria(t *testing.T) {
+	ctx := context.Background()
+	s, identity, _, run := newRecoveryFixture(t)
+	plan, err := s.SyncRunPlan(ctx, identity.TenantID, run.ID, "release record", []RunPlanStepInput{
+		{Step: "Write and verify release record", Status: "in_progress"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := plan.Plan.Steps[0]
+	resolved, err := s.ResolveVerificationBinding(ctx, identity.TenantID, run.ID, verification.Binding{
+		StepID: step.StepID,
+	}, "/workspace")
+	if err != nil || resolved == nil || resolved.StepID != step.StepID || resolved.Criterion != "Write and verify release record" {
+		t.Fatalf("binding without pre-declared success_criteria failed: %+v err=%v", resolved, err)
+	}
+}

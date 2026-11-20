@@ -10,7 +10,8 @@ import (
 // One walker owns coercion and validation for every tool, independent of the
 // model or wire protocol. Refusals never dispatch a partially corrected call.
 func checkToolArguments(schema ToolSchema, args map[string]interface{}, coerce, validate bool) (map[string]interface{}, error) {
-	check := argumentCheck{coerce: coerce, validate: validate}
+	mode, _ := args["mode"].(string)
+	check := argumentCheck{coerce: coerce, validate: validate, patchMode: strings.TrimSpace(mode) == "patch"}
 	out := check.object("", args, schema.Properties, schema.Required, schema.AdditionalProperties, true)
 	if len(check.issues) != 0 {
 		return nil, errors.Join(check.issues...)
@@ -19,8 +20,8 @@ func checkToolArguments(schema ToolSchema, args map[string]interface{}, coerce, 
 }
 
 type argumentCheck struct {
-	coerce, validate bool
-	issues           []error
+	coerce, validate, patchMode bool
+	issues                      []error
 }
 
 // Eight independent errors are enough for one correction without flooding the
@@ -37,6 +38,11 @@ func (c *argumentCheck) object(path string, value map[string]interface{}, proper
 	if c.validate {
 		for _, name := range required {
 			if _, ok := value[name]; !ok {
+				if c.patchMode && name == "status" && strings.HasPrefix(path, "plan[") {
+					if stepID, ok := value["step_id"].(string); ok && strings.TrimSpace(stepID) != "" {
+						continue
+					}
+				}
 				c.add(fmt.Errorf("missing required parameter: %s — expected %s", joinParameterPath(path, name), expectedParameter(properties[name])))
 			}
 		}

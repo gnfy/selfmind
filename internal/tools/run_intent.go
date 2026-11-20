@@ -52,11 +52,25 @@ type DenyScope struct {
 	Resolved bool `json:"resolved,omitempty"`
 }
 
+// ClarifyExchange keeps the assistant's question separate from the person's
+// answer. Neither this record nor its options grants an execution capability.
+type ClarifyExchange struct {
+	ClarifyID  string   `json:"clarify_id"`
+	RunID      string   `json:"run_id"`
+	Question   string   `json:"question"`
+	Options    []string `json:"options,omitempty"`
+	Answer     string   `json:"answer"`
+	AnsweredAt int64    `json:"answered_at"`
+}
+
+const MaxClarifyExchanges = 6
+
 // RunIntentSnapshot separates durable control-plane facts from user-authored
 // evidence before an approval judge sees them. GoalSummary is advisory context;
 // none of these fields bypasses deterministic approval floors or stored grants.
 type RunIntentSnapshot struct {
-	AuthorizationParentRunID string `json:"authorization_parent_run_id,omitempty"`
+	ClarifyExchanges         []ClarifyExchange `json:"clarify_exchanges,omitempty"`
+	AuthorizationParentRunID string            `json:"authorization_parent_run_id,omitempty"`
 	// Version-3 runs require semantic authorization review for effects in smart
 	// mode. Historical snapshots retain their earlier deterministic contract.
 	ModelAuthorization              bool                    `json:"model_authorization,omitempty"`

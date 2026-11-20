@@ -39,6 +39,7 @@ type WorkUnitPlanInput struct {
 	GoalDigest    string
 	PlanStatus    string
 	RelatedTaskID string
+	StepIDs       []string
 }
 
 // StaleWorkUnitReferenceError preserves the local rejected id while exposing
@@ -139,6 +140,8 @@ func (s *Store) syncRunWorkUnitsTx(ctx context.Context, tx *sql.Tx, tenant, runI
 		if err != nil {
 			return nil, err
 		}
+		var reopened bool
+		var reopenedAfterCursor int64
 		if unit != nil {
 			if matched[unit.ID] {
 				return nil, fmt.Errorf("work unit %s appears more than once in the plan snapshot", unit.ID)
@@ -147,6 +150,11 @@ func (s *Store) syncRunWorkUnitsTx(ctx context.Context, tx *sql.Tx, tenant, runI
 			// Reopening an obligation starts a new execution window. Keep
 			// the closed unit available to exact historical evidence references.
 			if workUnitTerminal(unit.Status) && (item.PlanStatus == "pending" || item.PlanStatus == "in_progress") {
+				reopened = true
+				reopenedAfterCursor = unit.FinishedCursor
+				if reopenedAfterCursor == 0 {
+					reopenedAfterCursor = currentCursor
+				}
 				unit = nil
 			}
 		}
@@ -166,7 +174,7 @@ func (s *Store) syncRunWorkUnitsTx(ctx context.Context, tx *sql.Tx, tenant, runI
 		unit.RelatedTaskID = item.RelatedTaskID
 		unit.GoalDigest = item.GoalDigest
 		unit.PlanStatus = item.PlanStatus
-		if err := upsertProjectedWorkUnitTx(ctx, tx, unit, currentCursor, now); err != nil {
+		if err := upsertProjectedWorkUnitTx(ctx, tx, unit, currentCursor, now, item.StepIDs, reopened, reopenedAfterCursor); err != nil {
 			return nil, err
 		}
 	}
@@ -181,7 +189,7 @@ func (s *Store) syncRunWorkUnitsTx(ctx context.Context, tx *sql.Tx, tenant, runI
 		if !workUnitTerminal(unit.Status) {
 			unit.PlanStatus = "cancelled"
 		}
-		if err := upsertProjectedWorkUnitTx(ctx, tx, unit, currentCursor, now); err != nil {
+		if err := upsertProjectedWorkUnitTx(ctx, tx, unit, currentCursor, now, nil, false, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -222,7 +230,7 @@ func normalizeWorkUnitGoal(goal string) string {
 	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(goal))), " ")
 }
 
-func upsertProjectedWorkUnitTx(ctx context.Context, tx *sql.Tx, unit *RunWorkUnit, finishCursor, now int64) error {
+func upsertProjectedWorkUnitTx(ctx context.Context, tx *sql.Tx, unit *RunWorkUnit, finishCursor, now int64, stepIDs []string, reopened bool, reopenedAfterCursor int64) error {
 	status := unit.Status
 	startedAt := nullableUnix(unit.StartedAt)
 	finishedAt := nullableUnix(unit.FinishedAt)
@@ -233,6 +241,7 @@ func upsertProjectedWorkUnitTx(ctx context.Context, tx *sql.Tx, unit *RunWorkUni
 	if refs == "" {
 		refs = "[]"
 	}
+	closedBeforeCursor := closedStepWorkUnitCursorTx(ctx, tx, unit.RunID, stepIDs, reopenedAfterCursor)
 	switch unit.PlanStatus {
 	case "in_progress":
 		if !workUnitTerminal(status) {
@@ -240,6 +249,11 @@ func upsertProjectedWorkUnitTx(ctx context.Context, tx *sql.Tx, unit *RunWorkUni
 			if startedAt == nil {
 				startedAt = now
 				startedCursor = finishCursor
+				if !reopened {
+					if checkCursor := earliestStepBoundVerificationCursorTx(ctx, tx, unit.RunID, stepIDs, closedBeforeCursor, finishCursor); checkCursor > 0 && checkCursor <= startedCursor {
+						startedCursor = checkCursor - 1
+					}
+				}
 			}
 		}
 	case "pending":
@@ -250,6 +264,17 @@ func upsertProjectedWorkUnitTx(ctx context.Context, tx *sql.Tx, unit *RunWorkUni
 		if !workUnitTerminal(status) {
 			if unit.PlanStatus == "completed" {
 				status = WorkUnitCompleted
+				if startedCursor == 0 && unit.Sequence > 1 {
+					var prevCursor int64
+					if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(finished_cursor), 0) FROM run_work_units WHERE run_id=? AND sequence < ? AND finished_cursor < ?`, unit.RunID, unit.Sequence, finishCursor).Scan(&prevCursor); err == nil && prevCursor > 0 {
+						startedCursor = prevCursor
+					}
+				}
+				if !reopened && startedCursor > 0 {
+					if checkCursor := earliestStepBoundVerificationCursorTx(ctx, tx, unit.RunID, stepIDs, closedBeforeCursor, finishCursor); checkCursor > 0 && checkCursor <= startedCursor {
+						startedCursor = checkCursor - 1
+					}
+				}
 				verification, refs, _, _ = workUnitEvidenceProjectionTx(ctx, tx, unit.RunID, startedCursor, finishCursor)
 			} else {
 				status = WorkUnitCancelled
@@ -279,7 +304,7 @@ func upsertProjectedWorkUnitTx(ctx context.Context, tx *sql.Tx, unit *RunWorkUni
 		 outcome_summary=CASE WHEN excluded.status='completed' AND run_work_units.outcome_summary='' THEN excluded.goal_digest ELSE run_work_units.outcome_summary END,
 		 verification_state=excluded.verification_state, verification_refs_json=excluded.verification_refs_json,
 		 started_at=COALESCE(run_work_units.started_at, excluded.started_at), finished_at=excluded.finished_at,
-		 started_cursor=CASE WHEN run_work_units.started_cursor=0 THEN excluded.started_cursor ELSE run_work_units.started_cursor END,
+		 started_cursor=CASE WHEN run_work_units.started_cursor=0 OR (excluded.started_cursor>0 AND excluded.started_cursor<run_work_units.started_cursor) THEN excluded.started_cursor ELSE run_work_units.started_cursor END,
 		 finished_cursor=excluded.finished_cursor`,
 		unit.ID, unit.IdentityTenantID, unit.PersonID, unit.WorkspaceID, unit.RunID, unit.Sequence,
 		unit.PrimaryTaskID, unit.RelatedTaskID, unit.GoalDigest, unit.PlanStatus, status,
@@ -322,7 +347,8 @@ func maxRunEventCursorTx(ctx context.Context, tx *sql.Tx, runID string) (int64, 
 // durable finish marker, never from assuming that zero means "keep reading".
 func workUnitEvidenceWindowTx(ctx context.Context, tx *sql.Tx, runID, unitID string) (start, end int64, err error) {
 	var closed bool
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(started_cursor,0),COALESCE(finished_cursor,0),COALESCE(finished_at,0)>0 FROM run_work_units WHERE run_id=? AND id=?`, runID, unitID).Scan(&start, &end, &closed)
+	var sequence int
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(started_cursor,0),COALESCE(finished_cursor,0),COALESCE(finished_at,0)>0,COALESCE(sequence,0) FROM run_work_units WHERE run_id=? AND id=?`, runID, unitID).Scan(&start, &end, &closed, &sequence)
 	if err == nil && end == 0 {
 		if !closed {
 			end, err = maxRunEventCursorTx(ctx, tx, runID)
@@ -332,7 +358,123 @@ func workUnitEvidenceWindowTx(ctx context.Context, tx *sql.Tx, runID, unitID str
 			err = tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(cursor),0) FROM task_events WHERE run_id=? AND (idempotency_key=? OR type='run.finished')`, runID, "run:"+runID+":terminal").Scan(&end)
 		}
 	}
+	if err == nil && start == 0 && sequence > 1 && end > 0 {
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(finished_cursor), 0) FROM run_work_units WHERE run_id=? AND sequence > 0 AND sequence < ? AND finished_cursor < ?`, runID, sequence, end).Scan(&start)
+		if start > 0 {
+			stepIDs := workUnitPlanStepIDsTx(ctx, tx, runID, unitID)
+			closedBefore := closedStepWorkUnitCursorTx(ctx, tx, runID, stepIDs, 0)
+			if checkCursor := earliestStepBoundVerificationCursorTx(ctx, tx, runID, stepIDs, closedBefore, end); checkCursor > 0 && checkCursor <= start {
+				start = checkCursor - 1
+			}
+		}
+	}
 	return
+}
+
+func workUnitPlanStepIDsTx(ctx context.Context, tx *sql.Tx, runID, unitID string) []string {
+	rows, err := tx.QueryContext(ctx, `SELECT step_id FROM run_plan_steps
+		WHERE run_id=? AND work_unit_id=? AND plan_version=(SELECT COALESCE(MAX(version),0) FROM run_plan_versions WHERE run_id=?)
+		ORDER BY sequence`, runID, unitID, runID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var stepIDs []string
+	for rows.Next() {
+		var stepID string
+		if rows.Scan(&stepID) == nil && strings.TrimSpace(stepID) != "" {
+			stepIDs = append(stepIDs, strings.TrimSpace(stepID))
+		}
+	}
+	return stepIDs
+}
+
+func closedStepWorkUnitCursorTx(ctx context.Context, tx *sql.Tx, runID string, stepIDs []string, minCursor int64) int64 {
+	closedCursor := minCursor
+	for _, rawID := range stepIDs {
+		stepID := strings.TrimSpace(rawID)
+		if stepID == "" {
+			continue
+		}
+		var cursor int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(u.finished_cursor), 0)
+			FROM run_plan_steps s
+			JOIN run_work_units u ON u.run_id = s.run_id AND u.id = s.work_unit_id
+			WHERE s.run_id = ? AND s.step_id = ? AND COALESCE(u.finished_cursor, 0) > 0`, runID, stepID).Scan(&cursor); err == nil && cursor > closedCursor {
+			closedCursor = cursor
+		}
+	}
+	return closedCursor
+}
+
+// earliestStepBoundVerificationCursorTx finds the earliest verification event
+// in (afterCursor, upToCursor] explicitly bound to one of stepIDs. Because the
+// runtime permits verify(step_id=...) on a pending step before update_plan
+// transitions its work unit, starting the work unit's window at checkCursor-1
+// keeps that explicit check inside the work unit's evidence window without
+// crossing any prior closed work unit for those steps.
+func earliestStepBoundVerificationCursorTx(ctx context.Context, tx *sql.Tx, runID string, stepIDs []string, afterCursor, upToCursor int64) int64 {
+	if len(stepIDs) == 0 || upToCursor <= afterCursor {
+		return 0
+	}
+	targetSteps := make(map[string]bool, len(stepIDs))
+	for _, rawID := range stepIDs {
+		if id := strings.TrimSpace(rawID); id != "" {
+			targetSteps[id] = true
+		}
+	}
+	if len(targetSteps) == 0 {
+		return 0
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT COALESCE(cursor,0), type, COALESCE(payload_json,'{}') FROM task_events
+		WHERE run_id=? AND ((type='evidence.recorded' AND COALESCE(cursor,0)>? AND COALESCE(cursor,0)<=?) OR type='evidence.adopted')
+		ORDER BY COALESCE(cursor,0), rowid`, runID, afterCursor, upToCursor)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	var earliest int64
+	for rows.Next() {
+		var cursor int64
+		var eventType, raw string
+		if rows.Scan(&cursor, &eventType, &raw) != nil {
+			continue
+		}
+		if eventType == "evidence.adopted" {
+			var adoption observationAdoption
+			if json.Unmarshal([]byte(raw), &adoption) != nil {
+				continue
+			}
+			if adoption.SourceCursor <= afterCursor || adoption.SourceCursor > upToCursor || !targetSteps[strings.TrimSpace(adoption.StepID)] {
+				continue
+			}
+			if earliest == 0 || adoption.SourceCursor < earliest {
+				earliest = adoption.SourceCursor
+			}
+			continue
+		}
+		var payload struct {
+			Evidence workUnitEvidence `json:"evidence"`
+		}
+		if json.Unmarshal([]byte(raw), &payload) != nil || payload.Evidence.Kind != "verification" || payload.Evidence.Command == nil {
+			continue
+		}
+		binding := payload.Evidence.Command.Binding
+		if !verification.ValidBinding(binding) {
+			continue
+		}
+		stepID := strings.TrimSpace(binding.StepID)
+		if stepID == "" && targetSteps[strings.TrimSpace(binding.Target)] {
+			stepID = strings.TrimSpace(binding.Target)
+		}
+		if !targetSteps[stepID] {
+			continue
+		}
+		if cursor > afterCursor && (earliest == 0 || cursor < earliest) {
+			earliest = cursor
+		}
+	}
+	return earliest
 }
 
 type workUnitEvidence struct {
@@ -455,9 +597,9 @@ func workUnitVerificationChecksTx(ctx context.Context, tx *sql.Tx, runID string,
 		if evidence.Kind == "mutation" {
 			for _, file := range evidence.Files {
 				if file.BeforeSHA256 != file.AfterSHA256 {
-					mutations = append(mutations, verification.Mutation{Path: file.Path, FinishedAt: evidence.FinishedAt})
+					mutations = append(mutations, verification.Mutation{Path: file.Path, FinishedAt: evidence.FinishedAt, ToolCallID: evidence.ToolCallID})
 					if file.ResolvedPath != "" && file.ResolvedPath != file.Path {
-						mutations = append(mutations, verification.Mutation{Path: file.ResolvedPath, FinishedAt: evidence.FinishedAt})
+						mutations = append(mutations, verification.Mutation{Path: file.ResolvedPath, FinishedAt: evidence.FinishedAt, ToolCallID: evidence.ToolCallID})
 					}
 				}
 			}

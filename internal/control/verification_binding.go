@@ -49,6 +49,26 @@ func (s *Store) ValidateVerificationReplacement(ctx context.Context, tenant, run
 			}
 		}
 		if unit == nil {
+			for i := range units {
+				if units[i].Status == WorkUnitPending {
+					startCursor := units[i].StartedCursor
+					if startCursor == 0 && units[i].Sequence > 1 {
+						for j := 0; j < i; j++ {
+							if units[j].FinishedCursor > startCursor {
+								startCursor = units[j].FinishedCursor
+							}
+						}
+					}
+					if evidenceCursor > startCursor {
+						copyUnit := units[i]
+						copyUnit.StartedCursor = startCursor
+						unit = &copyUnit
+						break
+					}
+				}
+			}
+		}
+		if unit == nil {
 			for i := len(units) - 1; i >= 0; i-- {
 				if units[i].Status == WorkUnitCompleted && evidenceCursor > units[i].StartedCursor {
 					unit = &units[i]

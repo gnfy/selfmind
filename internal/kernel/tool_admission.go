@@ -72,6 +72,42 @@ func requestedCallsWithRefusals(allowed []llm.ToolCall, refused []refusedToolCal
 	return out
 }
 
+func allowedAfterTransferProposal(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "work_select", "finish_run", "queue_user_input",
+		"read_file", "list_files", "ls_r", "search_files", "batch_read", "tool_output_view",
+		"work_inspect", "work_search", "session_search",
+		"get_current_time", "tool_search":
+		return true
+	default:
+		return false
+	}
+}
+
+func filterToolCallsForProposedTransfer(allowed []llm.ToolCall, refused []refusedToolCall) ([]llm.ToolCall, []refusedToolCall) {
+	kept := make([]llm.ToolCall, 0, len(allowed))
+	for _, call := range allowed {
+		if allowedAfterTransferProposal(call.Function) {
+			kept = append(kept, call)
+			continue
+		}
+		refused = append(refused, refusedToolCall{
+			call: call,
+			err:  toolAdmissionError{code: "transfer_proposal_pending"},
+		})
+	}
+	return kept, refused
+}
+
+func hasRefusalCode(refused []refusedToolCall, code string) bool {
+	for _, item := range refused {
+		if item.err.code == code {
+			return true
+		}
+	}
+	return false
+}
+
 type toolAdmissionError struct{ code string }
 
 func (e toolAdmissionError) Error() string {
@@ -80,6 +116,8 @@ func (e toolAdmissionError) Error() string {
 		return "Tool call was not executed: this tool is unavailable in the current turn phase or strategy."
 	case "tool_attempt_limit":
 		return "Tool call was not executed: this lifecycle tool reached its bounded attempt limit."
+	case "transfer_proposal_pending":
+		return "Tool call was not executed: a work_select resume transfer is proposed for gateway commit after this turn, and executing tool side effects now would cancel that transfer."
 	default:
 		return "Tool call was not executed: the action budget is exhausted or reserved for verification."
 	}
@@ -87,7 +125,10 @@ func (e toolAdmissionError) Error() string {
 func (e toolAdmissionError) ModelSafeMessage() string { return e.Error() }
 func (e toolAdmissionError) ToolErrorCode() string    { return e.code }
 func (toolAdmissionError) ToolErrorCategory() string  { return "policy" }
-func (toolAdmissionError) ToolRecoveryHint() string {
+func (e toolAdmissionError) ToolRecoveryHint() string {
+	if e.code == "transfer_proposal_pending" {
+		return "Respond to the user now (or call finish_run) without executing effectful tools so the gateway can commit and start the proposed continuation run immediately after this turn."
+	}
 	return "Use the currently exposed tools to record an honest outcome from existing evidence. Do not claim the refused action happened. If necessary work remains, preserve it as unfinished."
 }
 func (toolAdmissionError) ToolFailurePhase() string   { return "admission" }

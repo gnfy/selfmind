@@ -810,3 +810,38 @@ func TestWorkflowGoalSanitizationRemovesCredentialValues(t *testing.T) {
 		t.Fatalf("workflow goal retained credential material: %s", got)
 	}
 }
+
+func TestWaitingUserRunWithPartialVerificationParksWorkUnitAndSkillActivation(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	identity, _ := store.ResolveOrCreateAccount(ctx, "default", "cli", "park-partial", "Park")
+	task, _ := store.CreateTask(ctx, TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, Title: "multi-phase", Channel: "cli"})
+	run, _ := store.StartRun(ctx, task, "cli", "execute phase 1 and pause for approval")
+	key := SkillKey(identity.TenantID, "phase-runner", "user", "agent-created", "/skills", "phase-runner/SKILL.md")
+	if _, err := store.ActivateSkill(ctx, ActivateSkillInput{
+		IdentityTenantID: identity.TenantID, ControlTenantID: identity.TenantID,
+		PersonID: identity.PersonID, RunID: run.ID, WorkUnitID: run.WorkUnitID,
+		SkillKey: key, SkillName: "phase-runner", VersionHash: "v1", ContentBody: "phase",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MaterializeRunFinalization(ctx, RunFinalization{
+		Identity: *identity, RunID: run.ID, RunStatus: "waiting_user", TaskID: task.ID, TaskStatus: "waiting_user",
+		Summary: "Phase 1 done; awaiting user approval for Phase 2", VerificationState: "partial", Channel: "cli",
+		Event: Event{Type: "run.finished", Payload: json.RawMessage(`{"status":"waiting_user"}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var unitStatus, activationOutcome string
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM run_work_units WHERE identity_tenant_id=? AND run_id=? AND id=?`,
+		identity.TenantID, run.ID, run.WorkUnitID).Scan(&unitStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT state FROM run_skill_activations WHERE identity_tenant_id=? AND run_id=? AND work_unit_id=?`,
+		identity.TenantID, run.ID, run.WorkUnitID).Scan(&activationOutcome); err != nil {
+		t.Fatal(err)
+	}
+	if unitStatus != WorkUnitParked || activationOutcome != SkillActivationParked {
+		t.Fatalf("unitStatus=%q activationOutcome=%q, want parked/parked", unitStatus, activationOutcome)
+	}
+}

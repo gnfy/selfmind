@@ -891,3 +891,72 @@ func TestClarifyOptionOrdinalAndParkedWorkSelectionComposition(t *testing.T) {
 		t.Fatalf("expected clarify answered via work selection, got %+v err=%v", answered, err)
 	}
 }
+
+func TestAnswerCommandShorthandPrefixAndDisambiguation(t *testing.T) {
+	daemon, store, identity, task, run := newClarifyTestServer(t)
+	ctx := context.Background()
+
+	// 1. No pending question.
+	handled, reply, _, err := daemon.tryHandleControlCommand(ctx, identity, api.MessageRequest{
+		Platform: "cli", Channel: "cli", Content: "/answer anything",
+	})
+	if err != nil || !handled || !strings.Contains(reply, "no pending clarification") {
+		t.Fatalf("expected no-pending clarify reply, got handled=%v reply=%q err=%v", handled, reply, err)
+	}
+
+	// 2. Single pending question preserves answers starting with a number ("1 台服务器").
+	c1, err := store.CreateClarifyRequest(ctx, control.ClarifyRequest{
+		TenantID: identity.TenantID, PersonID: identity.PersonID, TaskID: task.ID, RunID: run.ID,
+		Question: "How many servers?", Channel: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handled, reply, _, err = daemon.tryHandleControlCommand(ctx, identity, api.MessageRequest{
+		Platform: "cli", Channel: "cli", Content: "/answer 1 台服务器",
+	})
+	if err != nil || !handled || !strings.Contains(reply, "continuing with your answer") {
+		t.Fatalf("single-clarify /answer failed: handled=%v reply=%q err=%v", handled, reply, err)
+	}
+	got1, _ := store.GetClarifyRequest(ctx, identity.TenantID, c1.ID)
+	if got1 == nil || got1.Status != "answered" || got1.Answer != "1 台服务器" {
+		t.Fatalf("unexpected clarify state: %+v", got1)
+	}
+
+	// 3. Multiple pending questions disambiguate via ordinal or clarify_id prefix.
+	c2, err := store.CreateClarifyRequest(ctx, control.ClarifyRequest{
+		TenantID: identity.TenantID, PersonID: identity.PersonID, TaskID: task.ID, RunID: run.ID,
+		Question: "Which region?", Channel: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3, err := store.CreateClarifyRequest(ctx, control.ClarifyRequest{
+		TenantID: identity.TenantID, PersonID: identity.PersonID, TaskID: task.ID, RunID: run.ID,
+		Question: "Which tier?", Channel: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handled, reply, _, err = daemon.tryHandleControlCommand(ctx, identity, api.MessageRequest{
+		Platform: "cli", Channel: "cli", Content: "/answer prod",
+	})
+	if err != nil || !handled || !strings.Contains(reply, "Several questions are waiting") {
+		t.Fatalf("expected disambiguation prompt, got handled=%v reply=%q err=%v", handled, reply, err)
+	}
+	prefix := c2.ID
+	if len(prefix) > 14 {
+		prefix = prefix[:14]
+	}
+	handled, reply, _, err = daemon.tryHandleControlCommand(ctx, identity, api.MessageRequest{
+		Platform: "cli", Channel: "cli", Content: "/answer " + prefix + " us-west-2",
+	})
+	if err != nil || !handled || !strings.Contains(reply, "continuing with your answer") {
+		t.Fatalf("prefix /answer failed: handled=%v reply=%q err=%v", handled, reply, err)
+	}
+	got2, _ := store.GetClarifyRequest(ctx, identity.TenantID, c2.ID)
+	got3, _ := store.GetClarifyRequest(ctx, identity.TenantID, c3.ID)
+	if got2 == nil || got2.Answer != "us-west-2" || got3 == nil || got3.Status != "pending" {
+		t.Fatalf("unexpected states after prefix answer: c2=%+v c3=%+v", got2, got3)
+	}
+}

@@ -125,6 +125,14 @@ func yqObservationArgs(args []string) bool {
 
 func gitObservationArgs(args []string) bool {
 	if len(args) > 0 {
+		switch args[0] {
+		case "branch":
+			return gitBranchObservationArgs(args[1:])
+		case "tag":
+			return gitTagObservationArgs(args[1:])
+		case "remote":
+			return gitRemoteObservationArgs(args[1:])
+		}
 		if grammar, ok := gitQueryArguments[args[0]]; ok {
 			_, valid := observationOperands(args[1:], grammar.switches, grammar.values, false)
 			return valid
@@ -138,6 +146,134 @@ func gitObservationArgs(args []string) bool {
 	return ok
 }
 
+// gitBranchObservationArgs allows only query forms of `git branch` (such as
+// bare `git branch`, `git branch -a`, `git branch -r`, `git branch -v`,
+// `git branch --show-current`, `git branch --list ...`, `git branch --contains ...`)
+// and rejects branch creation (`git branch new-branch`), deletion (`-d`, `-D`),
+// rename (`-m`, `-M`), copy (`-c`, `-C`), or upstream mutation (`-u`, `--set-upstream-to`).
+func gitBranchObservationArgs(args []string) bool {
+	operands, ok := observationOperands(args,
+		"-a -r -v -q -l -i --all --remotes --verbose --quiet --list --show-current --ignore-case --no-color --color --abbrev --no-abbrev --column --no-column --merged --no-merged --help",
+		"--format --sort --contains --no-contains --points-at --merged --no-merged",
+		false,
+	)
+	if !ok {
+		return false
+	}
+	if len(operands) == 0 {
+		return true
+	}
+	for _, arg := range args {
+		if arg == "-l" || arg == "--list" || arg == "-a" || arg == "--all" || arg == "-r" || arg == "--remotes" ||
+			arg == "--contains" || strings.HasPrefix(arg, "--contains=") ||
+			arg == "--no-contains" || strings.HasPrefix(arg, "--no-contains=") ||
+			arg == "--merged" || strings.HasPrefix(arg, "--merged=") ||
+			arg == "--no-merged" || strings.HasPrefix(arg, "--no-merged=") ||
+			arg == "--points-at" || strings.HasPrefix(arg, "--points-at=") {
+			return true
+		}
+	}
+	return false
+}
+
+// gitTagObservationArgs allows only query forms of `git tag` (bare `git tag`,
+// `git tag -l ...`, `git tag --list ...`, `git tag --contains ...`, `git tag --points-at ...`)
+// and rejects tag creation (`git tag v1.0`, `-a`, `-s`, `-u`, `-f`) or deletion (`-d`, `--delete`).
+func gitTagObservationArgs(args []string) bool {
+	operands, ok := observationOperands(args,
+		"-l -n -i --list --ignore-case --no-color --color --column --no-column --merged --no-merged --help",
+		"--format --sort --contains --no-contains --points-at --merged --no-merged -n",
+		true,
+	)
+	if !ok {
+		return false
+	}
+	if len(operands) == 0 {
+		return true
+	}
+	for _, arg := range args {
+		if arg == "-l" || arg == "--list" ||
+			arg == "--contains" || strings.HasPrefix(arg, "--contains=") ||
+			arg == "--no-contains" || strings.HasPrefix(arg, "--no-contains=") ||
+			arg == "--merged" || strings.HasPrefix(arg, "--merged=") ||
+			arg == "--no-merged" || strings.HasPrefix(arg, "--no-merged=") ||
+			arg == "--points-at" || strings.HasPrefix(arg, "--points-at=") {
+			return true
+		}
+	}
+	return false
+}
+
+// gitRemoteObservationArgs allows `git remote`, `git remote -v`, `git remote --verbose`,
+// `git remote get-url [--push] [--all] <name>`, and `git remote show [-n] <name>`,
+// while rejecting `add`, `remove`, `rm`, `set-url`, `rename`, `prune`, `update`, `set-head`, `set-branches`.
+func gitRemoteObservationArgs(args []string) bool {
+	operands, ok := observationOperands(args, "-v --verbose --push --all -n --help", "", false)
+	if !ok {
+		return false
+	}
+	if len(operands) == 0 {
+		return true
+	}
+	switch operands[0] {
+	case "get-url":
+		return len(operands) == 2
+	case "show":
+		return len(operands) <= 2
+	default:
+		return false
+	}
+}
+
+func dockerObservationArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "-H" || strings.HasPrefix(arg, "-H") || arg == "--host" || strings.HasPrefix(arg, "--host=") ||
+			arg == "--config" || strings.HasPrefix(arg, "--config=") ||
+			strings.HasPrefix(arg, "--tls") || arg == "--follow" || arg == "-w" || arg == "--watch" {
+			return false
+		}
+		if (args[0] == "logs" || (len(args) > 1 && args[0] == "compose" && args[1] == "logs")) && (arg == "-f" || arg == "--follow") {
+			return false
+		}
+		if args[0] == "stats" && !slicesContains(args, "--no-stream") {
+			return false
+		}
+	}
+	return true
+}
+
+func slicesContains(items []string, target string) bool {
+	for _, item := range items {
+		if strings.TrimSpace(item) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func goObservationArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "version":
+		_, ok := observationOperands(args[1:], "-m -v", "", false)
+		return ok
+	case "env":
+		_, ok := observationOperands(args[1:], "-json -changed", "", false)
+		return ok
+	case "list":
+		_, ok := observationOperands(args[1:], "-e -f -json -compiled -deps -test -m -u -versions -retracted -find", "-f -mod -tags -buildvcs", false)
+		return ok
+	default:
+		return false
+	}
+}
+
 // Option meaning belongs to the subcommand. In particular grep -n is a
 // boolean, whereas log -n consumes a count; treating them alike can swallow a
 // dangerous following option. Unknown execution/configuration options fail.
@@ -149,5 +285,13 @@ var gitQueryArguments = map[string]struct{ switches, values string }{
 	"rev-list": {
 		switches: "--count --left-right --left-only --right-only --cherry-pick --cherry-mark --all --branches --tags --remotes --first-parent --merges --no-merges --reverse --topo-order --date-order --full-history --ancestry-path --boundary --objects --objects-edge --timestamp --header --parents --children --quiet",
 		values:   "-n --max-count --skip --since --until --after --before --author --committer --grep --format --pretty --min-parents --max-parents --exclude",
+	},
+	"shortlog": {
+		switches: "-n -s -e -c -w --numbered --summary --email --committer --all --merges --no-merges --group",
+		values:   "--since --until --after --before --author --committer --grep --format --group",
+	},
+	"blame": {
+		switches: "-b -c -e -f -l -n -p -s -t -w -M -C --root --show-stats --porcelain --line-porcelain --incremental --show-name --show-number --show-email --abbrev --no-abbrev --color-lines --color-by-age",
+		values:   "-L -S --since --until --after --before --ignore-rev --ignore-revs-file --abbrev",
 	},
 }

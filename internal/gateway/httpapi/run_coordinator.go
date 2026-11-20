@@ -563,7 +563,7 @@ func (c *RunCoordinator) runMessage(ctx context.Context, identity *control.Ident
 		"platform_user_id": req.PlatformUserID,
 		"presentation":     c.runPresentation(ctx, run, req),
 		"resumes_run_id":   run.ResumesRunID,
-		"approval_intent":  persistedApprovalIntent{Version: 3, Snapshot: c.intentSnapshotWithOffer(ctx, identity, task, run, workspace, req, req.Channel)},
+		"approval_intent":  persistedApprovalIntent{Version: currentApprovalIntentVersion, Snapshot: c.intentSnapshotWithOffer(ctx, identity, task, run, workspace, req, req.Channel)},
 	}
 	if queueID := strings.TrimSpace(req.QueueID); queueID != "" {
 		startedPayload["queue_id"] = queueID
@@ -805,13 +805,14 @@ func (c *RunCoordinator) runMessage(ctx context.Context, identity *control.Ident
 	// recovery then skips only semantic expansion, retaining current scope,
 	// lexical references and the normal foreground context for ordinary input.
 	runtimeContext := c.selectedTaskRuntimeContextWithMode(ctx, task, run, workspace, req.Platform, req.Channel, req.Content, attach.resolvedPolicy().ContextMode, parent)
-	if isUserOriginTurn(ctx, req) && !req.ForceNew && attach.reason == taskAttachNewLabel &&
+	if isUserOriginTurn(ctx, req) && !req.ForceNew && (attach.reason == taskAttachNewLabel || parent == nil) &&
 		strings.TrimSpace(req.ReplyToRunID) == "" && strings.TrimSpace(req.ApprovalID) == "" && strings.TrimSpace(req.ClarifyID) == "" {
 		runtimeContext.WorkContinuityHints = c.workContinuityHints(ctx, identity, run, req.Channel, 3)
 	}
 	ctx = kernel.WithTaskRuntimeContext(ctx, runtimeContext)
 	agentInput := c.withGatewayContext(req.Content, identity, task, workspace, req.ExecutionRoots, req.Attachments)
 	agentInput = c.withResumeContext(ctx, identity, task, parent, intent, attach.claimsPriorRuns(), agentInput)
+	agentInput = c.withTaskSkillViewedContext(ctx, identity, task, run, agentInput)
 	// Independent of continuation intent: any run on a task with uncertain
 	// (crash-orphaned) side-effect tool calls must verify before repeating
 	// (P0-B closure — a boot-requeued run re-drains as a "new" message).
@@ -940,12 +941,27 @@ func (c *RunCoordinator) runMessage(ctx context.Context, identity *control.Ident
 	if selection != nil && selection.Rejected {
 		outcome.Status = "waiting_user"
 		outcome.CompletionReason = "work_selection_rejected"
-		outcome.Resumable = true
+		outcome.Resumable = false
 		outcome.Summary = selection.Notice
 		outcome.NextSteps = []string{"Confirm whether to continue the historical work separately. No continuation was queued."}
 	}
+	if outcome.CompletionReason == "work_selection_rejected" {
+		outcome.Resumable = false
+	}
 	verification, evidenceFiles := c.evidenceOutcome(finCtx, task.TenantID, run.ID)
 	outcome.Verification, outcome.Files = verification, evidenceFiles
+	if !structuredOutcome && outcome.Status == "done" && outcome.CompletionReason == "natural_response" &&
+		strings.TrimSpace(run.ResumesRunID) != "" && len(evidenceFiles) == 0 && len(verification.Checks) == 0 &&
+		len(c.acceptedPlanSteps(finCtx, identity.TenantID, run.ID)) == 0 {
+		trimmedContent := strings.TrimSpace(content)
+		if strings.HasSuffix(trimmedContent, "?") || strings.HasSuffix(trimmedContent, "？") {
+			if parentRun, parentErr := d.Control.GetRun(finCtx, identity.TenantID, run.ResumesRunID); parentErr == nil && parentRun != nil && parentRun.Status == "waiting_user" {
+				outcome.Status = "waiting_user"
+				outcome.CompletionReason = "awaiting_user_input"
+				outcome.Resumable = true
+			}
+		}
+	}
 	outcome.ClaimMismatches = verificationClaimMismatches(outcome)
 	outcome = applyVerificationOutcome(outcome)
 	if !hasFinalContent && !structuredOutcome && (selection == nil || !selection.Rejected) {

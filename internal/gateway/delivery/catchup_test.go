@@ -461,3 +461,102 @@ func TestCatchUpPermanentFailureLeavesNoFakePendingRow(t *testing.T) {
 		t.Fatalf("undelivered=%+v err=%v", undelivered, err)
 	}
 }
+
+func TestCatchUpDropsClarifyResolvedWhileSessionWasStale(t *testing.T) {
+	ctx := context.Background()
+	store, err := openDeliveryFixture(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	clarify, err := store.CreateClarifyRequest(ctx, control.ClarifyRequest{
+		ID: "clar_stale", TenantID: "default", PersonID: "p1", Question: "Which env?", Channel: "wx-chat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := &switchableReceiptSender{err: refreshRequiredError("prepare failed")}
+	svc := NewService(store, sender, Options{PollInterval: time.Hour})
+	if err := svc.EnqueueAndTry(ctx, Message{
+		TenantID: "default", PersonID: "p1", Platform: "weixin", PlatformUserID: "wx", Channel: "wx-chat",
+		Content: "Which env?", Kind: KindClarify, ClarifyID: clarify.ID,
+	}); err == nil {
+		t.Fatal("initial session failure must surface")
+	}
+	if _, err := store.AnswerClarifyRequest(ctx, "default", "p1", clarify.ID, "prod", "wx-chat"); err != nil {
+		t.Fatal(err)
+	}
+
+	sender.err = nil
+	sender.confirmed = true
+	sender.sent = nil
+	if n := svc.CatchUpRecoverable(ctx, "default", "p1", "weixin", "wx", "wx-chat"); n != 0 {
+		t.Fatalf("confirmed catch-up = %d, want 0", n)
+	}
+	if len(sender.sent) != 0 {
+		t.Fatalf("answered clarify was replayed: %v", sender.sent)
+	}
+}
+
+func TestCatchUpSupersedesUnconfirmedFinalResultAndLabelsPendingSessionWhenNewerRunExists(t *testing.T) {
+	ctx := context.Background()
+	store, err := openDeliveryFixture(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	oldTask, err := store.CreateTask(ctx, control.TaskCreate{
+		TenantID: "default", PersonID: "p1", Title: "RUQX-1601", Channel: "wx-chat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRun, err := store.StartRun(ctx, oldTask, "wx-chat", "RUQX-1601")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sender := &switchableReceiptSender{confirmed: false}
+	svc := NewService(store, sender, Options{PollInterval: time.Hour})
+	if err := svc.EnqueueAndTry(ctx, Message{
+		TenantID: "default", PersonID: "p1", Platform: "weixin", PlatformUserID: "wx", Channel: "wx-chat",
+		TaskID: oldTask.ID, RunID: oldRun.ID, Kind: KindFinalResult, Content: "old unconfirmed result",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRun2, err := store.StartRun(ctx, oldTask, "wx-chat", "RUQX-1601 part 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.err = refreshRequiredError("prepare failed")
+	if err := svc.EnqueueAndTry(ctx, Message{
+		TenantID: "default", PersonID: "p1", Platform: "weixin", PlatformUserID: "wx", Channel: "wx-chat",
+		TaskID: oldTask.ID, RunID: oldRun2.ID, Kind: KindFinalResult, Content: "old pending-session result",
+	}); err == nil {
+		t.Fatal("expected prepare failure")
+	}
+
+	// Start a newer run on the same channel before catch-up fires.
+	newTask, err := store.CreateTask(ctx, control.TaskCreate{
+		TenantID: "default", PersonID: "p1", Title: "RUQX-1617", Channel: "wx-chat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartRun(ctx, newTask, "wx-chat", "RUQX-1617"); err != nil {
+		t.Fatal(err)
+	}
+
+	sender.err = nil
+	sender.confirmed = true
+	sender.sent = nil
+	if n := svc.CatchUpRecoverable(ctx, "default", "p1", "weixin", "wx", "wx-chat"); n != 1 {
+		t.Fatalf("confirmed catch-up = %d, want 1 (only pending_session replayed)", n)
+	}
+	if len(sender.sent) != 1 || !strings.HasPrefix(sender.sent[0], "[历史任务结果补发]\n") || !strings.Contains(sender.sent[0], "old pending-session result") {
+		t.Fatalf("catch-up sent = %v, want labeled pending_session result and no duplicate unconfirmed replay", sender.sent)
+	}
+}

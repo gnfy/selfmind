@@ -19,6 +19,14 @@ import (
 
 var terminalMarkdown = goldmark.New(goldmark.WithExtensions(extension.GFM))
 
+func init() {
+	// Modern terminal emulators render Unicode East Asian Ambiguous glyphs
+	// (box-drawing rules ─/━/│, bullets •, ellipsis …) as single-column cells
+	// even under CJK UTF-8 locales, while Wide/Fullwidth CJK ideographs and
+	// punctuation remain 2 columns regardless of EastAsianWidth.
+	runewidth.DefaultCondition.EastAsianWidth = false
+}
+
 type markdownStyles struct {
 	heading1, heading2, heading3, heading lipgloss.Style
 	code, inline, link, muted, quote      lipgloss.Style

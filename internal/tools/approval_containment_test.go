@@ -324,3 +324,65 @@ func TestTriageDenyBreakerHandsOffToHuman(t *testing.T) {
 		t.Fatalf("a tripped breaker must stop spending judge calls, calls = %d", judge.calls)
 	}
 }
+
+func TestExpandedObservationCatalogAndBenignInlineEnv(t *testing.T) {
+	allowed := []string{
+		"AWS_PAGER=\"\" aws ecs describe-services --cluster prod --services web",
+		"AWS_PAGER=cat aws ec2 describe-instances --instance-ids i-123",
+		"aws eks describe-cluster --name main",
+		"aws rds describe-db-instances",
+		"aws logs describe-log-groups",
+		"aws s3 ls s3://my-bucket/prefix",
+		"kubectl top pods -n default",
+		"kubectl top nodes",
+		"kubectl events -n default",
+		"kubectl api-resources",
+		"kubectl explain deployment.spec",
+		"GIT_PAGER=cat git branch -a",
+		"git branch --show-current",
+		"git tag -l 'v1.*'",
+		"git remote -v",
+		"git shortlog -sn",
+		"git blame -L 1,10 README.md",
+		"gh issue view 42",
+		"gh issue list --state open",
+		"docker ps --format '{{.Names}}'",
+		"docker inspect web",
+		"docker logs --tail 50 web",
+		"NO_COLOR=1 go version",
+		"LC_ALL=C go env GOPATH",
+		"TZ=UTC go list ./...",
+		"dig +short example.com",
+		"nslookup example.com",
+		"free -m",
+		"vm_stat",
+	}
+	for _, cmd := range allowed {
+		if !observationOnlyExec("terminal", map[string]interface{}{"command": cmd}) {
+			t.Fatalf("expected declared read-only observation for %q", cmd)
+		}
+	}
+
+	rejected := []string{
+		"AWS_PAGER='sh -c id' aws ecs describe-services --cluster prod",
+		"LD_PRELOAD=/tmp/evil.so git status",
+		"PATH=/tmp/bin git status",
+		"FOO=bar git status",
+		"git branch feature/new-branch",
+		"git branch -D main",
+		"git branch -m old new",
+		"git tag v1.0.0",
+		"git tag -d v1.0.0",
+		"git remote add origin https://example.com/repo.git",
+		"git remote set-url origin https://example.com/repo.git",
+		"aws s3 cp s3://a s3://b",
+		"docker exec web sh",
+		"docker run alpine id",
+		"go test ./...",
+	}
+	for _, cmd := range rejected {
+		if observationOnlyExec("terminal", map[string]interface{}{"command": cmd}) {
+			t.Fatalf("expected command %q NOT to be treated as read-only observation", cmd)
+		}
+	}
+}

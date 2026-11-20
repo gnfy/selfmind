@@ -348,7 +348,11 @@ func (c *RunCoordinator) resolveTask(ctx context.Context, identity *control.Iden
 			return nil, taskAttach{}, fmt.Errorf("approval task is invalid or no longer available")
 		}
 		task, err = c.bindTaskWorkspaceIfMissing(ctx, identity, task, req, nil)
-		attach := newTaskAttach(taskAttachApprovalResume, inputWorkKey, false, false)
+		workKey := store.RunWorkKey(ctx, identity.TenantID, approval.RunID)
+		if workKey == "" {
+			workKey = inputWorkKey
+		}
+		attach := newTaskAttach(taskAttachApprovalResume, workKey, false, false)
 		attach.resumesRunID = approval.RunID
 		return task, attach, err
 	}
@@ -370,7 +374,11 @@ func (c *RunCoordinator) resolveTask(ctx context.Context, identity *control.Iden
 			return nil, taskAttach{}, fmt.Errorf("clarification task is invalid or no longer available")
 		}
 		task, err = c.bindTaskWorkspaceIfMissing(ctx, identity, task, req, nil)
-		attach := newTaskAttach(taskAttachClarifyResume, inputWorkKey, false, false)
+		workKey := store.RunWorkKey(ctx, identity.TenantID, clarify.RunID)
+		if workKey == "" {
+			workKey = inputWorkKey
+		}
+		attach := newTaskAttach(taskAttachClarifyResume, workKey, false, false)
 		attach.resumesRunID = clarify.RunID
 		return task, attach, err
 	}
@@ -390,7 +398,14 @@ func (c *RunCoordinator) resolveTask(ctx context.Context, identity *control.Iden
 			return nil, taskAttach{}, fmt.Errorf("reply task is invalid or no longer available")
 		}
 		task, err = c.bindTaskWorkspaceIfMissing(ctx, identity, task, req, nil)
-		attach := newTaskAttach(taskAttachReplyToRun, inputWorkKey, false, false)
+		workKey := strings.TrimSpace(parent.WorkKey)
+		if workKey == "" {
+			workKey = store.RunWorkKey(ctx, identity.TenantID, parent.ID)
+		}
+		if workKey == "" {
+			workKey = inputWorkKey
+		}
+		attach := newTaskAttach(taskAttachReplyToRun, workKey, false, false)
 		attach.resumesRunID = parent.ID
 		return task, attach, err
 	}
@@ -721,7 +736,7 @@ func (c *RunCoordinator) intentWithAddedRequirements(ctx context.Context, identi
 		return base
 	}
 	if len(added) == 0 {
-		return base
+		return c.intentWithClarifyExchanges(ctx, identity, base, runID)
 	}
 	overlaid := base
 	overlaid.AddedRequirements = append([]string(nil), base.AddedRequirements...)
@@ -751,7 +766,7 @@ func (c *RunCoordinator) intentWithAddedRequirements(ctx context.Context, identi
 		overlaid.AddedRequirementIDs = overlaid.AddedRequirementIDs[len(overlaid.AddedRequirementIDs)-10:]
 		overlaid.AuthorizationEvidenceIncomplete = true
 	}
-	return tools.BoundApprovalEvidence(overlaid)
+	return c.intentWithClarifyExchanges(ctx, identity, overlaid, runID)
 }
 
 // intentSnapshotWithOffer builds the approval-evidence snapshot and attaches
@@ -767,8 +782,15 @@ func (c *RunCoordinator) intentSnapshotWithOffer(ctx context.Context, identity *
 	// Runtime dispatch reuses the exact evidence frozen at Run start. A later
 	// channel message must not silently change what an earlier "yes" accepted.
 	if c != nil && c.srv != nil && c.srv.Control != nil && identity != nil && run != nil {
-		var frozen persistedApprovalIntent
-		if raw, err := c.srv.Control.RunApprovalIntent(ctx, identity.TenantID, identity.PersonID, run.ID); err == nil && json.Unmarshal(raw, &frozen) == nil && (frozen.Version == 2 || frozen.Version == 3) {
+		raw, err := c.srv.Control.RunApprovalIntent(ctx, identity.TenantID, identity.PersonID, run.ID)
+		if err != nil {
+			return unavailableContinuationIntent(runIntentSnapshot(req, task, run, workspace))
+		}
+		if len(raw) > 0 {
+			var frozen persistedApprovalIntent
+			if json.Unmarshal(raw, &frozen) != nil || frozen.Version < 1 || frozen.Version > currentApprovalIntentVersion {
+				return unavailableContinuationIntent(runIntentSnapshot(req, task, run, workspace))
+			}
 			if run.ResumesRunID != "" && frozen.Snapshot.AuthorizationParentRunID != run.ResumesRunID {
 				return c.continuationApprovalIntent(ctx, identity, run, frozen.Snapshot)
 			}
@@ -782,14 +804,8 @@ func (c *RunCoordinator) intentSnapshotWithOffer(ctx context.Context, identity *
 	if !snapshot.UserAuthored() || c == nil || c.srv == nil || c.srv.Control == nil || identity == nil {
 		return snapshot
 	}
-	offer, err := c.srv.Control.PrecedingAssistantOffer(ctx, identity.TenantID, identity.PersonID, channel)
-	if err != nil {
-		log.Debug("approval intent: prior assistant offer unavailable", "error", err)
-		return snapshot
-	}
-	if trimmed := strings.TrimSpace(offer); trimmed != "" {
-		snapshot.PriorAssistantOffer = tools.RedactSensitive(trimmed)
-	}
+	// Channel adjacency is not evidence that this request accepts another Run.
+	// Exact continuations above supply their own attributed parent context.
 	return tools.BoundApprovalEvidence(snapshot)
 }
 
@@ -2052,4 +2068,35 @@ func claimStoredApprovalDecision(ctx context.Context, store *control.Store, tena
 	arm.consumed()
 	resolved, _ := storedApprovalDecision(claimed)
 	return resolved, true, nil
+}
+
+// Refresh answers at every dispatch/review, just like steering. The original
+// frozen intent remains immutable; the existing intent guard fences late input.
+func (c *RunCoordinator) intentWithClarifyExchanges(ctx context.Context, identity *control.IdentityContext, base tools.RunIntentSnapshot, runID string) tools.RunIntentSnapshot {
+	rows, incomplete, err := c.srv.Control.RunAnsweredClarifications(ctx, identity.TenantID, identity.PersonID, runID, tools.MaxClarifyExchanges)
+	if err != nil {
+		base.AuthorizationEvidenceIncomplete = true
+		return tools.BoundApprovalEvidence(base)
+	}
+	previous := base.ClarifyExchanges
+	base.ClarifyExchanges = nil
+	available := make(map[string]bool, len(rows))
+	for _, q := range rows {
+		available[q.ID] = true
+	}
+	for _, old := range previous {
+		if !available[old.ClarifyID] {
+			base.ClarifyExchanges = append(base.ClarifyExchanges, old)
+			incomplete = true
+		}
+	}
+	for _, q := range rows {
+		options := control.ClarifyChoices(q.Options)
+		for i := range options {
+			options[i] = tools.RedactSensitive(options[i])
+		}
+		base.ClarifyExchanges = append(base.ClarifyExchanges, tools.ClarifyExchange{ClarifyID: q.ID, RunID: q.RunID, Question: tools.RedactSensitive(q.Question), Options: options, Answer: tools.RedactSensitive(q.Answer), AnsweredAt: q.UpdatedAt.Unix()})
+	}
+	base.AuthorizationEvidenceIncomplete = base.AuthorizationEvidenceIncomplete || incomplete
+	return tools.BoundApprovalEvidence(base)
 }

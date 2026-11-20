@@ -152,9 +152,10 @@ func activatedToolNamesFromSearchResult(toolName, raw string) []string {
 	switch strings.TrimSpace(toolName) {
 	case "skill_select":
 		var result struct {
-			DeliveryMode string `json:"delivery_mode"`
+			DeliveryMode string   `json:"delivery_mode"`
+			LinkedFiles  []string `json:"linked_files"`
 		}
-		if json.Unmarshal([]byte(raw), &result) == nil && result.DeliveryMode == SkillDeliveryModePaged {
+		if json.Unmarshal([]byte(raw), &result) == nil && (result.DeliveryMode == SkillDeliveryModePaged || len(result.LinkedFiles) > 0) {
 			return []string{"skill_view"}
 		}
 		return nil
@@ -201,6 +202,9 @@ func activateToolsFromSearchResult(ctx context.Context, toolName, raw string) []
 func activeSkillNeedsViewTool(skill *ActiveSkillContext, maxChars int) bool {
 	if skill == nil {
 		return false
+	}
+	if len(skill.LinkedFiles) > 0 {
+		return true
 	}
 	mode := strings.TrimSpace(skill.DeliveryMode)
 	if mode == "" && skill.DeliveryContractVersion <= 0 {

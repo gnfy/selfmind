@@ -10,26 +10,25 @@ import (
 type Mutation struct {
 	Path       string
 	FinishedAt int64
+	ToolCallID string
 }
 
 func RelevantMutationAt(check Check, mutations []Mutation) int64 {
-	if check.Binding != nil && check.Binding.Version == 3 && check.Binding.LocalDependencies == nil && len(check.Binding.UnresolvedLocalDependencies) == 0 && check.CWD != "" && filepath.IsAbs(check.CWD) {
-		target := strings.TrimSpace(check.Binding.Target)
-		if target != "" && target != check.Binding.StepID && !strings.ContainsAny(target, " \t\n\r") && strings.Contains(target, "/") {
-			dep := target
-			if !filepath.IsAbs(dep) {
-				dep = filepath.Join(check.CWD, dep)
-			}
-			deps := []string{filepath.Clean(dep)}
-			binding := *check.Binding
-			binding.LocalDependencies = &deps
-			check.Binding = &binding
-		}
-	}
-	latest := int64(0)
+	mutation, _ := RelevantMutation(check, mutations)
+	return mutation.FinishedAt
+}
+
+// RelevantMutation uses the same conservative input rule for verdicts and diagnostics.
+func RelevantMutation(check Check, mutations []Mutation) (Mutation, bool) {
+	latest := Mutation{}
 	for _, mutation := range mutations {
 		affected := true
-		if ValidBinding(check.Binding) && check.Binding.Version >= 2 && check.Binding.LocalDependencies != nil && len(check.Binding.UnresolvedLocalDependencies) == 0 && filepath.IsAbs(mutation.Path) {
+		if check.Binding != nil && filepath.IsAbs(mutation.Path) && isReleaseAuditRecordPath(mutation.Path) {
+			// Writing or updating release stage/audit records under .release/,
+			// /releases/, or *.evidence.json does not mutate build/service/deployment
+			// inputs and should not mark prior verification checks stale.
+			affected = false
+		} else if ValidBinding(check.Binding) && check.Binding.Version >= 2 && check.Binding.LocalDependencies != nil && len(check.Binding.UnresolvedLocalDependencies) == 0 && filepath.IsAbs(mutation.Path) {
 			affected = false
 			dependencies := append(append([]string(nil), (*check.Binding.LocalDependencies)...), check.Binding.ResolvedLocalDependencies...)
 			for _, dependency := range dependencies {
@@ -40,11 +39,18 @@ func RelevantMutationAt(check Check, mutations []Mutation) int64 {
 				}
 			}
 		}
-		if affected && mutation.FinishedAt > latest {
-			latest = mutation.FinishedAt
+		if affected && mutation.FinishedAt > latest.FinishedAt {
+			latest = mutation
 		}
 	}
-	return latest
+	return latest, latest.FinishedAt > 0
+}
+
+func isReleaseAuditRecordPath(path string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(path))
+	return strings.Contains(cleaned, "/.release/") || strings.HasSuffix(cleaned, "/.release") ||
+		strings.Contains(cleaned, "/releases/") || strings.HasSuffix(cleaned, "/releases") ||
+		strings.HasSuffix(cleaned, ".evidence.json")
 }
 
 func overlapsPath(a, b string) bool {
@@ -82,7 +88,7 @@ func StateWithMutations(mutations []Mutation, checks []Check) (string, string) {
 			if r := []rune(target); len(r) > 200 {
 				target = string(r[:200]) + "…"
 			}
-			gaps = append(gaps, fmt.Sprintf("%s (target %q)", check.ToolCallID, target))
+			gaps = append(gaps, fmt.Sprintf("%s: %s (target %q)", check.ToolCallID, mutationDiagnostic(check, mutations), target))
 			if len(gaps) == 4 {
 				break
 			}
@@ -93,4 +99,23 @@ func StateWithMutations(mutations []Mutation, checks []Check) (string, string) {
 		summary += Blockers(mutations, checks)
 	}
 	return status, summary
+}
+
+func mutationDiagnostic(check Check, mutations []Mutation) string {
+	mutation, ok := RelevantMutation(check, mutations)
+	if !ok {
+		return "mutation source unavailable"
+	}
+	path := []rune(mutation.Path)
+	if len(path) > 120 {
+		path = append(path[:120], '…')
+	}
+	description := fmt.Sprintf("invalidated by path=%q at_unix_nano=%d", string(path), mutation.FinishedAt)
+	if mutation.ToolCallID != "" {
+		description += fmt.Sprintf(" tool_call_id=%q", mutation.ToolCallID)
+	}
+	if check.Binding == nil || check.Binding.LocalDependencies == nil {
+		description += "; local_dependencies omitted: all workspace changes apply"
+	}
+	return description
 }

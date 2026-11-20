@@ -13,11 +13,14 @@ const (
 	SkillDeliveryModeFull   = "full"
 	SkillDeliveryModePaged  = "paged"
 
-	minSkillMainTokens       = 512
-	maxSkillMainTokens       = 2048
-	maxSkillMainBytes        = 8 * 1024
-	maxSkillCatalogBytes     = 8000
-	fallbackSkillSliceTokens = 512
+	minSkillMainTokens                  = 512
+	maxSkillMainTokens                  = 2048
+	maxSkillMainBytes                   = 8 * 1024
+	frontierSkillContextWindowThreshold = 128000
+	frontierMaxSkillMainTokens          = 6144
+	frontierMaxSkillMainBytes           = 24 * 1024
+	maxSkillCatalogBytes                = 8000
+	fallbackSkillSliceTokens            = 512
 )
 
 // SkillMainDelivery is the immutable model-visible main page fixed when a
@@ -67,13 +70,19 @@ func ValidateSkillMainDeliveryReceipt(contractVersion int, mode, content, delive
 func RuntimeContextBudgetForContextTokens(contextTokens int) RuntimeContextBudget {
 	mainTokens := fallbackSkillSliceTokens
 	catalogTokens := fallbackSkillSliceTokens
+	tokenCap := maxSkillMainTokens
+	byteCap := maxSkillMainBytes
+	if contextTokens > frontierSkillContextWindowThreshold {
+		tokenCap = frontierMaxSkillMainTokens
+		byteCap = frontierMaxSkillMainBytes
+	}
 	if contextTokens > 0 {
 		mainTokens = contextTokens * 3 / 100
 		if mainTokens < minSkillMainTokens {
 			mainTokens = minSkillMainTokens
 		}
-		if mainTokens > maxSkillMainTokens {
-			mainTokens = maxSkillMainTokens
+		if mainTokens > tokenCap {
+			mainTokens = tokenCap
 		}
 		catalogTokens = contextTokens * 2 / 100
 		if catalogTokens < 1 {
@@ -81,8 +90,8 @@ func RuntimeContextBudgetForContextTokens(contextTokens int) RuntimeContextBudge
 		}
 	}
 	mainBytes := mainTokens * 4
-	if mainBytes > maxSkillMainBytes {
-		mainBytes = maxSkillMainBytes
+	if mainBytes > byteCap {
+		mainBytes = byteCap
 	}
 	catalogBytes := catalogTokens * 4
 	if catalogBytes > maxSkillCatalogBytes {
@@ -164,7 +173,7 @@ func BuildSkillMainDeliveryWithinBudget(content string, maxBodyBytes, maxBodyTok
 	if len(body) > maxBodyBytes || (maxBodyTokens > 0 && delivery.SourceTokens > maxBodyTokens) {
 		delivery.Mode = SkillDeliveryModePaged
 		delivery.Sections = skillLevelTwoSections(body)
-		delivery.Content = renderPagedSkillIndex(len(body), maxBodyBytes, maxBodyTokens, delivery.Sections)
+		delivery.Content = renderPagedSkillIndex(len(body), delivery.SourceTokens, maxBodyBytes, maxBodyTokens, delivery.Sections)
 	}
 	digest := sha256.Sum256([]byte(delivery.Content))
 	delivery.DeliveredHash = fmt.Sprintf("%x", digest[:])
@@ -197,10 +206,25 @@ func skillLevelTwoSections(body string) []string {
 	return sections
 }
 
-func renderPagedSkillIndex(sourceBytes, maxBodyBytes, maxBodyTokens int, sections []string) string {
+func renderPagedSkillIndex(sourceBytes, sourceTokens, maxBodyBytes, maxBodyTokens int, sections []string) string {
 	var b strings.Builder
 	b.WriteString("[PAGED SKILL MAIN]\n")
-	fmt.Fprintf(&b, "The stored instruction body is %d bytes and exceeds this activation's %d-byte main-page budget. No instruction prefix is being treated as complete. Load the required pages with skill_view before applying them.\n", sourceBytes, maxBodyBytes)
+	var causes []string
+	if sourceBytes > maxBodyBytes {
+		causes = append(causes, "byte limit")
+	}
+	if maxBodyTokens > 0 && sourceTokens > maxBodyTokens {
+		causes = append(causes, "estimated-token limit")
+	}
+	reason := strings.Join(causes, " and ")
+	fmt.Fprintf(&b, "Stored instructions: %d bytes, %d estimated tokens. Paging triggered by %s (limits: %d bytes", sourceBytes, sourceTokens, reason, maxBodyBytes)
+	if maxBodyTokens > 0 {
+		fmt.Fprintf(&b, ", %d estimated tokens", maxBodyTokens)
+	}
+	b.WriteString("). No instruction prefix is complete; load required pages with skill_view before applying them.\n")
+	if sourceBytes <= maxBodyBytes {
+		b.WriteString("Tip: omit section (call skill_view with name only) to load the full main instructions in a single page.\n")
+	}
 	if len(sections) == 0 {
 		b.WriteString("This document has no level-two section boundaries. Read it with skill_view using offset_bytes and limit_bytes, starting at offset 0.\n")
 	} else {
@@ -222,7 +246,7 @@ func renderPagedSkillIndex(sourceBytes, maxBodyBytes, maxBodyTokens int, section
 	if !skillTextFits(result, maxBodyBytes, maxBodyTokens, 0) {
 		// The fallback is intentionally a complete actionable sentence, never a
 		// prefix masquerading as a complete Skill or a cut-off page index.
-		result = "[PAGED SKILL MAIN]\nLoad this Skill main with skill_view using offset_bytes and limit_bytes, starting at offset 0."
+		result = "[PAGED SKILL MAIN]\nPaging triggered by " + reason + ". Read with skill_view offset_bytes=0 and limit_bytes."
 		if !skillTextFits(result, maxBodyBytes, maxBodyTokens, 0) {
 			return ""
 		}

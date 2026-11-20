@@ -152,7 +152,7 @@ func (d *Server) recoverApprovalContinuations(ctx context.Context, drain bool) i
 			PersonID:       approval.PersonID,
 			Platform:       route.Platform,
 			PlatformUserID: route.PlatformUserID,
-			Channel:        continuationChannel(route.Platform, fallback(channel, route.Platform), sourceRun),
+			Channel:        d.continuationSessionChannel(approval.PersonID, route.Platform, fallback(channel, route.Platform), sourceRun),
 			Content:        parkedApprovalDecisionContent(approval.Status, approval.DecisionNote),
 			WorkspaceID:    recoveryWorkspaceID(sourceRun, task),
 			ExecutionRoots: executionRoots,

@@ -219,7 +219,7 @@ func (s *Store) ListTaskRuns(ctx context.Context, tenantID, taskID string, limit
 		        COALESCE(input_summary, ''), COALESCE(resumes_run_id, ''), status, started_at, finished_at
 		 FROM runs
 		 WHERE tenant_id = ? AND thread_id = ?
-		 ORDER BY started_at DESC, id DESC LIMIT ?`,
+		 ORDER BY started_at DESC, rowid DESC, id DESC LIMIT ?`,
 		normalizeTenant(tenantID), taskID, limit)
 	if err != nil {
 		return nil, err

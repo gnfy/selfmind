@@ -272,6 +272,27 @@ func SetExecutionScope(personKey string, scope ExecutionScope) func() {
 	}
 }
 
+// UpdateExecutionScopeTaskID updates the bound TaskID on a live Run's execution
+// scope after a same-domain direct continuation claim moves the Run from its
+// placeholder interaction thread onto the continued work thread.
+func UpdateExecutionScopeTaskID(runID, taskID string) {
+	runID = strings.TrimSpace(runID)
+	taskID = strings.TrimSpace(taskID)
+	if runID == "" || taskID == "" {
+		return
+	}
+	executionScopes.Lock()
+	defer executionScopes.Unlock()
+	for _, entries := range executionScopes.byKey {
+		for id, scope := range entries {
+			if strings.TrimSpace(scope.RunID) == runID {
+				scope.TaskID = taskID
+				entries[id] = scope
+			}
+		}
+	}
+}
+
 const runExecutionScopeKeyPrefix = "run:"
 
 // ExecutionScopeKeyForRun builds the run-scoped key. Empty for a scope with no
@@ -387,6 +408,9 @@ func WorkspaceScopeMiddleware() Middleware {
 					return "", err
 				}
 				args["cwd"] = scoped
+				if cmd, ok := args["command"].(string); ok {
+					args["command"] = stripRedundantScopedCwdPrefix(cwd, scoped, cmd)
+				}
 			case "read_file", "write_file", "search_files", "ls_r":
 				rawPath, _ := args["path"].(string)
 				scoped, err := resolveScopedPath(scope, rawPath)
@@ -616,4 +640,40 @@ func scopePatchContent(scope ExecutionScope, patchContent string) (string, error
 		}
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+func stripRedundantScopedCwdPrefix(rawCwd, scopedCwd, command string) string {
+	raw := strings.TrimSpace(rawCwd)
+	if raw == "" || raw == "." || filepath.IsAbs(raw) || strings.TrimSpace(scopedCwd) == "" {
+		return command
+	}
+	cleanRaw := filepath.Clean(raw)
+	if cleanRaw == "." || strings.HasPrefix(cleanRaw, "..") {
+		return command
+	}
+	info, err := os.Stat(scopedCwd)
+	if err != nil || !info.IsDir() {
+		return command
+	}
+	if _, err := os.Stat(filepath.Join(scopedCwd, cleanRaw)); err == nil {
+		return command
+	}
+	trimmed := strings.TrimLeft(command, " \t")
+	for _, target := range []string{raw, cleanRaw, `"` + raw + `"`, `'` + raw + `'`, `"` + cleanRaw + `"`, `'` + cleanRaw + `'`} {
+		for _, sep := range []string{"&&", ";"} {
+			prefix := "cd " + target
+			if !strings.HasPrefix(trimmed, prefix) {
+				continue
+			}
+			rest := strings.TrimLeft(trimmed[len(prefix):], " \t")
+			if !strings.HasPrefix(rest, sep) {
+				continue
+			}
+			after := strings.TrimLeft(rest[len(sep):], " \t")
+			if after != "" {
+				return after
+			}
+		}
+	}
+	return command
 }

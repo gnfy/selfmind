@@ -45,6 +45,38 @@ func (s *Store) PatchRunPlan(ctx context.Context, tenant, runID string, expected
 	return projection, nil
 }
 
+// PatchRunPlanWithoutAcceptanceReview applies a patch inside a single SQLite
+// transaction and rolls back without committing a new plan version if the
+// resulting snapshot triggers any acceptance review (verification deferral,
+// restated completed criteria, or cancellation deferral). Used by tail-step
+// auto-close so a rejected auto-close never commits a completed status to the
+// durable store while leaving the in-memory run outcome incomplete.
+func (s *Store) PatchRunPlanWithoutAcceptanceReview(ctx context.Context, tenant, runID string, expected int, explanation string, changes []RunPlanStepInput) (RunPlanProjection, error) {
+	if s == nil || s.db == nil {
+		return RunPlanProjection{}, fmt.Errorf("control store is unavailable")
+	}
+	if strings.TrimSpace(runID) == "" || len(changes) == 0 {
+		return RunPlanProjection{}, fmt.Errorf("run id and at least one changed step are required")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RunPlanProjection{}, err
+	}
+	defer tx.Rollback()
+	tenant = normalizeTenant(tenant)
+	projection, err := s.patchRunPlanTx(ctx, tx, tenant, runID, expected, explanation, changes)
+	if err != nil {
+		return RunPlanProjection{}, err
+	}
+	if len(projection.VerificationDeferred) > 0 || len(projection.CriteriaRestated) > 0 || len(projection.CancellationDeferred) > 0 {
+		return projection, nil
+	}
+	if err = tx.Commit(); err != nil {
+		return RunPlanProjection{}, err
+	}
+	return projection, nil
+}
+
 func (s *Store) patchRunPlanTx(ctx context.Context, tx *sql.Tx, tenant, runID string, expected int, explanation string, changes []RunPlanStepInput) (RunPlanProjection, error) {
 	previous, err := latestRunPlanTx(ctx, tx, tenant, runID)
 	if err != nil {
@@ -97,6 +129,16 @@ func mergeRunPlanPatch(runID string, previous *RunPlan, changes []RunPlanStepInp
 			return nil, fmt.Errorf("plan step %s appears more than once in the patch", item.StepID)
 		}
 		seen[item.StepID] = true
+		if strings.TrimSpace(item.Status) == "" {
+			switch {
+			case item.ReusePriorVerification || strings.TrimSpace(item.ReuseReason) != "":
+				item.Status = "completed"
+			case strings.TrimSpace(item.CancellationDisposition) != "" || strings.TrimSpace(item.CancellationReason) != "":
+				item.Status = "cancelled"
+			case strings.TrimSpace(item.Step) != "" || strings.TrimSpace(item.SuccessCriteria) != "" || item.VerificationRequired || item.WorkUnit || strings.TrimSpace(item.WorkUnitID) != "" || strings.TrimSpace(item.RelatedTaskID) != "":
+				item.Status = full[index].Status
+			}
+		}
 		full[index] = item
 	}
 	var active []string
@@ -106,7 +148,7 @@ func mergeRunPlanPatch(runID string, previous *RunPlan, changes []RunPlanStepInp
 		}
 	}
 	if len(active) > 1 {
-		return nil, fmt.Errorf("patch would leave more than one plan step in_progress (%s); explicitly finish or pause the previous active step", strings.Join(active, ", "))
+		return nil, fmt.Errorf("patch would leave more than one plan step in_progress (%s); explicitly finish or pause the previous active step (to recheck a step with verify, pass step_id or replaces without reopening it to in_progress)", strings.Join(active, ", "))
 	}
 	return full, nil
 }

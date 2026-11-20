@@ -71,6 +71,22 @@ func (c *RunCoordinator) commitWorkSelection(ctx context.Context, identity *cont
 	}
 	commit := &workSelectionCommit{Action: proposal.Action, RunID: target.ID}
 	if proposal.Action == "resume" {
+		if srcKey, dstKey, conflict := c.srv.Control.CheckContinuationWorkKeyConflict(ctx, identity.TenantID, run.ID, target.ID); conflict {
+			_ = c.appendWorkSelectionEvent(ctx, task, run, req.Channel, "work.selection_rejected", map[string]interface{}{
+				"action": proposal.Action, "run_id": target.ID, "reason": "work_key_mismatch",
+				"source_work_key": srcKey, "target_work_key": dstKey,
+			})
+			return nil, nil
+		}
+		if reqKey := uniqueTaskWorkKey(req.Content); reqKey != "" {
+			if targetKey := c.srv.Control.RunWorkKey(ctx, identity.TenantID, target.ID); targetKey != "" && !strings.EqualFold(reqKey, targetKey) {
+				_ = c.appendWorkSelectionEvent(ctx, task, run, req.Channel, "work.selection_rejected", map[string]interface{}{
+					"action": proposal.Action, "run_id": target.ID, "reason": "work_key_mismatch",
+					"source_work_key": reqKey, "target_work_key": targetKey,
+				})
+				return nil, nil
+			}
+		}
 		// A same-domain resume is claimed by work_select while the turn runs
 		// (ClaimInteractionContinuation); the run already carries the parent
 		// edge and the commit event. Nothing is left to queue.
@@ -109,12 +125,17 @@ func (c *RunCoordinator) commitWorkSelection(ctx context.Context, identity *cont
 				platform, userID, channel = c.srv.humanWaitContinuationRoute(ctx, identity, target, control.LoopCheckpointWaitClarification, proposal.ClarifyID, req.Channel)
 			}
 		}
+		continuationAdmission := req.Admission
+		if strings.TrimSpace(proposal.ClarifyID) != "" {
+			continuationAdmission = control.AdmissionSnapshot{}
+		}
 		queued, err := c.srv.Control.EnqueueSelectedContinuation(ctx, identity.TenantID, identity.PersonID, run.ID, target.ID, control.QueuedTask{
 			Channel: channel, Platform: platform, PlatformUserID: userID,
 			Content: content, ClarifyID: proposal.ClarifyID, ApprovalMode: req.ApprovalMode,
 			// The transfer carries the person's request on, under the
-			// authority that request was admitted with.
-			Admission: req.Admission,
+			// authority that request was admitted with (unless resuming a
+			// parked clarification, which inherits the parked run's admission).
+			Admission: continuationAdmission,
 		})
 		if err != nil {
 			return nil, err

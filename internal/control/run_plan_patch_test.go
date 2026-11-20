@@ -198,3 +198,18 @@ func TestPlanPatchOnContinuationKeepsAdoptedProofAndSource(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPlanPatchInfersStatusFromCancellationFields(t *testing.T) {
+	store, id, run, first := patchPlanFixture(t)
+	ctx := context.Background()
+	p, err := store.PatchRunPlan(ctx, id.TenantID, run.ID, first.Version, "cancel step 3", []RunPlanStepInput{
+		{StepID: first.Steps[2].StepID, CancellationDisposition: "unfinished", CancellationReason: "Blocked by missing external token"},
+	})
+	if err != nil {
+		t.Fatalf("PatchRunPlan with cancellation fields and omitted status failed: %v", err)
+	}
+	if p.Plan.Steps[2].CancellationDisposition != "unfinished" || p.Plan.Steps[2].CancellationReason != "Blocked by missing external token" {
+		t.Fatalf("expected inferred cancellation to preserve unfinished disposition, got %+v", p.Plan.Steps[2])
+	}
+}
+

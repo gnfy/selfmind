@@ -40,6 +40,10 @@ func validateRestrictionCitation(a TriageAssessment, intent RunIntentSnapshot) e
 			i, err := strconv.Atoi(parts[1])
 			if err == nil && i >= 0 {
 				switch parts[0] {
+				case "clarify_answer":
+					if i < len(intent.ClarifyExchanges) {
+						source = intent.ClarifyExchanges[i].Answer
+					}
 				case "person_added":
 					if i < len(intent.AddedRequirements) {
 						source = intent.AddedRequirements[i]

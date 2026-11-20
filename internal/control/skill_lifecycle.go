@@ -323,6 +323,20 @@ func (s *Store) ActiveSkillActivation(ctx context.Context, tenantID, runID, work
 	if lane == "" {
 		lane = "main"
 	}
+	if strings.TrimSpace(workUnitID) == "" {
+		row := s.db.QueryRowContext(ctx, `SELECT id, identity_tenant_id, control_tenant_id, person_id,
+			workspace_id, run_id, sequence, work_unit_id, execution_lane, primary_task_id,
+			related_task_id, skill_key, skill_name, version_hash, activation_source, attachment_mode,
+			state, fallback_reason, selected_at, finished_at, package_hash, delivery_contract_version,
+			delivery_mode, delivered_main, delivered_main_hash, delivered_main_bytes, resource_manifest_json FROM run_skill_activations
+			WHERE identity_tenant_id=? AND run_id=? AND execution_lane=?
+			AND state IN ('selected','active') ORDER BY sequence DESC LIMIT 1`, normalizeTenant(tenantID), runID, lane)
+		activation, err := scanSkillActivation(row)
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return activation, err
+	}
 	row := s.db.QueryRowContext(ctx, `SELECT id, identity_tenant_id, control_tenant_id, person_id,
 		workspace_id, run_id, sequence, work_unit_id, execution_lane, primary_task_id,
 		related_task_id, skill_key, skill_name, version_hash, activation_source, attachment_mode,
@@ -452,7 +466,7 @@ func finalizeRunSkillLifecycleTx(ctx context.Context, tx *sql.Tx, input RunFinal
 		unitState = WorkUnitCompleted
 		activationState = SkillActivationCompleted
 		fallbackReason = ""
-	case outcomeClass == evolutionOutcomeParked && cleanOutcome:
+	case outcomeClass == evolutionOutcomeParked && !input.ClaimMismatch && verification != "failed" && verification != "blocked":
 		unitState = WorkUnitParked
 		activationState = SkillActivationParked
 		fallbackReason = ""

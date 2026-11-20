@@ -134,3 +134,23 @@ func TestNewHTTPOutcomeAcceptedWhenRunStartedEventWasMissed(t *testing.T) {
 		t.Fatal("late old response replaced new outcome")
 	}
 }
+
+func TestFinishedRunRejectsLateStreamAndNextRunFlushesStaleStream(t *testing.T) {
+	m := NewController("", "", nil, "").model
+	m.localRequestActive, m.localRequestInput = true, "run 1641"
+	m.updateInner(MsgDaemonRunStarted{RunID: "run-1641", Input: "run 1641", Presentation: "foreground"})
+	m.updateInner(MsgAgentDone{Response: "RUQX-1641 completed", Input: "run 1641", Turn: &api.TurnStatus{RunID: "run-1641", Status: "done", TaskStatus: "done"}})
+	m.updateInner(MsgStream{Content: "late tail delta from run-1641", Event: uiEventRef{Source: eventSourceDaemon, RunID: "run-1641"}})
+	if m.processState().HasStreamContent() {
+		t.Fatalf("expected late stream delta after completion to be ignored, got %q", m.processState().streamContent())
+	}
+
+	m.applyProcessEffects(m.processState().Update(processEvent{kind: processStreamDelta, content: "residual live stream"}))
+	m.flushStaleLiveStream()
+	if m.processState().HasStreamContent() {
+		t.Fatalf("expected flushStaleLiveStream to clear process stream, got %q", m.processState().streamContent())
+	}
+	if len(m.messages) == 0 || m.messages[len(m.messages)-1].Content != "residual live stream" {
+		t.Fatalf("expected residual live stream to be committed to messages, got %+v", m.messages)
+	}
+}

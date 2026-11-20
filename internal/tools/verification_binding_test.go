@@ -145,4 +145,46 @@ func TestMissingDependencyCannotClaimUnrelatedMutation(t *testing.T) {
 	if len(deduped.UnresolvedLocalDependencies) != 0 || deduped.LocalDependencies == nil || !slices.Contains(*deduped.LocalDependencies, targetFile) {
 		t.Fatalf("expected duplicated cwd prefix in local_dependencies to resolve cleanly, got %+v", deduped)
 	}
+
+	cdSubdir, err := prepareVerificationBinding(map[string]interface{}{
+		"cwd":                root,
+		"command":            "cd cicd && test -f gcp/release.md",
+		"criterion":          "release record exists",
+		"target":             "release_record",
+		"local_dependencies": []string{"gcp/release.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cdSubdir.UnresolvedLocalDependencies) != 0 || cdSubdir.LocalDependencies == nil || !slices.Contains(*cdSubdir.LocalDependencies, targetFile) {
+		t.Fatalf("expected leading cd subdir in command to resolve relative local_dependencies cleanly, got %+v", cdSubdir)
+	}
+
+	absCDSubdir, err := prepareVerificationBinding(map[string]interface{}{
+		"cwd":                root,
+		"command":            "cd " + subCWD + " && test -f gcp/release.md",
+		"criterion":          "release record exists",
+		"target":             "release_record",
+		"local_dependencies": []string{"gcp/release.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(absCDSubdir.UnresolvedLocalDependencies) != 0 || absCDSubdir.LocalDependencies == nil || !slices.Contains(*absCDSubdir.LocalDependencies, targetFile) {
+		t.Fatalf("expected leading absolute cd subdir in command to resolve relative local_dependencies cleanly, got %+v", absCDSubdir)
+	}
+
+	gitCSubdir, err := prepareVerificationBinding(map[string]interface{}{
+		"cwd":                root,
+		"command":            "git -C " + subCWD + " show HEAD:gcp/release.md",
+		"criterion":          "release record exists",
+		"target":             "release_record",
+		"local_dependencies": []string{"gcp/release.md"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gitCSubdir.UnresolvedLocalDependencies) != 0 || gitCSubdir.LocalDependencies == nil || !slices.Contains(*gitCSubdir.LocalDependencies, targetFile) {
+		t.Fatalf("expected leading git -C subdir in command to resolve relative local_dependencies cleanly, got %+v", gitCSubdir)
+	}
 }

@@ -559,6 +559,9 @@ func segmentIsBaselineObservation(program string, fields []string) bool {
 // verb-shaped one. A flag ends the subcommand path, because everything after it
 // is an option or its value.
 func grantSegmentPrefix(program string, rest []string) []string {
+	if trimmed, ok := observationCommandArgs(program, rest); ok {
+		rest = trimmed
+	}
 	if subcommand, ok := grantAPISubcommands[program]; ok {
 		if prefix, matched := grantAPIPrefix(program, subcommand, rest); matched {
 			return prefix

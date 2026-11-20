@@ -734,6 +734,20 @@ func (s *Service) replayClaimedDelivery(ctx context.Context, d *control.Delivery
 		return "superseded", nil
 	}
 	msg := deliveryMessage(d)
+	if d != nil && strings.TrimSpace(d.Kind) == KindFinalResult && strings.TrimSpace(d.RunID) != "" {
+		if newerRun, err := s.store.HasNewerRunOnChannel(ctx, d.TenantID, d.PersonID, d.Channel, d.RunID, d.CreatedAt); err == nil && newerRun {
+			if strings.TrimSpace(d.Status) == "sent_unconfirmed" {
+				if err := s.store.MarkDeliverySuperseded(ctx, d.ID, "superseded by newer run on channel"); err != nil {
+					return "", err
+				}
+				return "superseded", nil
+			}
+			const historicalPrefix = "[历史任务结果补发]\n"
+			if !strings.HasPrefix(msg.Content, historicalPrefix) {
+				msg.Content = historicalPrefix + msg.Content
+			}
+		}
+	}
 	confirmed := true
 	err = nil
 	var nativeID string
@@ -789,6 +803,9 @@ func (s *Service) deliveryStillActionable(ctx context.Context, d *control.Delive
 		}
 	}
 	if d == nil || strings.TrimSpace(d.Kind) != KindApproval {
+		if d != nil && (strings.TrimSpace(d.Kind) == KindClarify || strings.TrimSpace(d.ClarifyID) != "") {
+			return s.store.IsClarifyDeliveryActionable(ctx, d.TenantID, d.PersonID, d.ClarifyID)
+		}
 		if choiceID := choiceIDForDelivery(d); choiceID != "" || (d != nil && d.Kind == KindTurnChoice) {
 			_, err := s.store.PeekPendingTurnChoice(ctx, d.TenantID, d.PersonID, choiceID, time.Now())
 			if errors.Is(err, control.ErrTurnChoiceNotFound) {

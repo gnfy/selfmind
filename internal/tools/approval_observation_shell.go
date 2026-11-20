@@ -49,7 +49,7 @@ func observationStmtCommands(stmt *syntax.Stmt, depth int, bindings map[string]s
 			}
 			return nil, true
 		}
-		if len(cmd.Assigns) != 0 || len(cmd.Args) == 0 {
+		if len(cmd.Args) == 0 || !benignObservationCallAssigns(cmd.Assigns, bindings) {
 			return nil, false
 		}
 		argv := make([]string, 0, len(cmd.Args))
@@ -74,11 +74,17 @@ func observationStmtCommands(stmt *syntax.Stmt, depth int, bindings map[string]s
 			argv = append(argv, value)
 		}
 		if argv[0] == "unset" {
+			if len(cmd.Assigns) > 0 {
+				return nil, false
+			}
 			for _, arg := range argv[1:] {
 				if !strings.HasPrefix(arg, "-") {
 					delete(bindings, arg)
 				}
 			}
+		}
+		if len(cmd.Assigns) > 0 && (argv[0] == "set" || argv[0] == "export" || argv[0] == "cd") {
+			return nil, false
 		}
 		return observationArgvCommands(argv, depth)
 	case *syntax.BinaryCmd:
@@ -131,9 +137,44 @@ func observationStmtCommands(stmt *syntax.Stmt, depth int, bindings map[string]s
 			}
 		}
 		return commands, len(commands) > 0
+	case *syntax.IfClause:
+		part, ok := observationIfCommands(cmd, depth+1, bindings, false)
+		invalidateOuterAssignedVars(stmt, bindings)
+		return part, ok
 	default:
 		return nil, false
 	}
+}
+
+func observationIfCommands(cmd *syntax.IfClause, depth int, bindings map[string]string, isElse bool) ([][]string, bool) {
+	if cmd == nil || depth > maxObservationShellDepth || (!isElse && len(cmd.Cond) == 0) || len(cmd.Then) == 0 {
+		return nil, false
+	}
+	var commands [][]string
+	condBindings := cloneObservationBindings(bindings)
+	for _, stmt := range cmd.Cond {
+		part, ok := observationStmtCommands(stmt, depth, condBindings)
+		if !ok {
+			return nil, false
+		}
+		commands = append(commands, part...)
+	}
+	thenBindings := cloneObservationBindings(condBindings)
+	for _, stmt := range cmd.Then {
+		part, ok := observationStmtCommands(stmt, depth, thenBindings)
+		if !ok {
+			return nil, false
+		}
+		commands = append(commands, part...)
+	}
+	if cmd.Else != nil {
+		elsePart, ok := observationIfCommands(cmd.Else, depth+1, cloneObservationBindings(condBindings), len(cmd.Else.Cond) == 0)
+		if !ok {
+			return nil, false
+		}
+		commands = append(commands, elsePart...)
+	}
+	return commands, len(commands) > 0
 }
 
 func localLoopObservesIteratorWithBindings(loop *syntax.ForClause, depth int, outer map[string]string) bool {
@@ -400,6 +441,64 @@ func recordObservationBindings(assigns []*syntax.Assign, bindings map[string]str
 		bindings[name] = val
 	}
 	return true
+}
+
+func benignObservationCallAssigns(assigns []*syntax.Assign, bindings map[string]string) bool {
+	for _, assign := range assigns {
+		if assign == nil || assign.Append || assign.Naked || assign.Index != nil || assign.Array != nil || assign.Name == nil {
+			return false
+		}
+		val := ""
+		if assign.Value != nil {
+			var ok bool
+			val, ok = staticObservationWordWithBindings(assign.Value, bindings)
+			if !ok {
+				return false
+			}
+		}
+		if !benignObservationInlineEnv(assign.Name.Value, val) {
+			return false
+		}
+	}
+	return true
+}
+
+// benignObservationInlineEnv permits strictly reviewed presentation and locale
+// inline assignments on a command call (such as `AWS_PAGER="" aws ...`,
+// `GIT_PAGER=cat git ...`, `NO_COLOR=1 ...`, `LC_ALL=C ...`, `TZ=UTC ...`)
+// without relaxing path, credential, proxy, or loader variable restrictions.
+func benignObservationInlineEnv(name, value string) bool {
+	if strings.IndexAny(value, "\r\n\x00") >= 0 {
+		return false
+	}
+	switch name {
+	case "AWS_PAGER", "GIT_PAGER", "GH_PAGER", "PAGER":
+		return value == "" || value == "cat"
+	case "GIT_TERMINAL_PROMPT":
+		return value == "0"
+	case "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED":
+		return value == "1"
+	case "PYTHONIOENCODING":
+		return strings.EqualFold(value, "utf-8") || strings.EqualFold(value, "utf8")
+	case "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE":
+		switch strings.ToLower(value) {
+		case "", "0", "1", "true", "false":
+			return true
+		}
+	case "TERM":
+		switch value {
+		case "dumb", "xterm", "xterm-256color":
+			return true
+		}
+	case "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANG":
+		switch value {
+		case "C", "POSIX", "C.UTF-8", "en_US.UTF-8":
+			return true
+		}
+	case "TZ":
+		return value == "UTC"
+	}
+	return false
 }
 
 func resolveObservationParam(param *syntax.ParamExp, bindings map[string]string) (string, bool) {

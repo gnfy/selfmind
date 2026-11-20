@@ -122,6 +122,17 @@ func (s *runCompletionSession) CompleteRun(ctx context.Context, fields map[strin
 	if err = json.Unmarshal(raw, &outcome); err != nil {
 		return true, err
 	}
+	if rawBody, _ := fields["final_response"].(string); outcome.Status == "waiting_user" && !outcome.NeedApprove && hasNumberedChoiceMenu(rawBody) {
+		if hasClarify, clarifyErr := c.srv.Control.HasClarifyForRun(ctx, s.identity.TenantID, s.identity.PersonID, s.run.ID); clarifyErr == nil && !hasClarify {
+			if plan, planErr := c.srv.Control.LatestRunPlan(ctx, s.identity.TenantID, s.run.ID); planErr == nil && planHasOpenStepsAfterPatch(plan, patch) {
+				return true, &completionFailure{
+					error:        fmt.Errorf("waiting_user with a numbered choice menu on an open Plan cannot create a durable clarification handle; call clarify(question, choices) to present options and park this Run"),
+					input:        true,
+					recoveryHint: "Call clarify with your question and 2–4 concise choices so the user can select an option directly, instead of ending the Run with a numbered prose menu in finish_run.",
+				}
+			}
+		}
+	}
 	version, _ := kernel.CurrentRunExecutionPlan(ctx)
 	input := control.RunCompletionInput{Status: outcome.Status, ExpectedPlanVersion: version, Assessments: outcome.Assessments}
 	for _, step := range patch {
@@ -217,6 +228,67 @@ func completionReasonForStatus(status string) string {
 		return "completed"
 	}
 	return status
+}
+
+func planHasOpenStepsAfterPatch(plan *control.RunPlan, patch []tools.PlanStep) bool {
+	if plan == nil || len(plan.Steps) == 0 {
+		return false
+	}
+	patched := make(map[string]string, len(patch))
+	for _, step := range patch {
+		if id := strings.TrimSpace(step.StepID); id != "" && strings.TrimSpace(step.Status) != "" {
+			patched[id] = strings.TrimSpace(step.Status)
+		}
+	}
+	for _, step := range plan.Steps {
+		status := step.Status
+		if override, ok := patched[step.StepID]; ok {
+			status = override
+		}
+		if status == "pending" || status == "in_progress" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNumberedChoiceMenu(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	tail := trimmed
+	if len(tail) > 1600 {
+		tail = tail[len(tail)-1600:]
+	}
+	lowerTail := strings.ToLower(tail)
+	hasCue := false
+	for _, cue := range []string{
+		"请确认", "请选择", "请告知", "请回复", "哪种方式", "下一步方式", "下一步执行方式",
+		"which option", "choose one", "select an option", "how would you like to proceed",
+	} {
+		if strings.Contains(lowerTail, cue) {
+			hasCue = true
+			break
+		}
+	}
+	if !hasCue {
+		return false
+	}
+	hasOne, hasTwo := false, false
+	for _, line := range strings.Split(tail, "\n") {
+		clean := strings.TrimSpace(line)
+		clean = strings.TrimLeft(clean, "*-• \t")
+		switch {
+		case strings.HasPrefix(clean, "1.") || strings.HasPrefix(clean, "1)") || strings.HasPrefix(clean, "1、"):
+			hasOne = true
+		case strings.HasPrefix(clean, "2.") || strings.HasPrefix(clean, "2)") || strings.HasPrefix(clean, "2、"):
+			if hasOne {
+				hasTwo = true
+			}
+		}
+	}
+	return hasOne && hasTwo
 }
 
 type completionFailure struct {

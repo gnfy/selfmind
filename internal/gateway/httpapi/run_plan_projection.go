@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"selfmind/internal/control"
 	"selfmind/internal/kernel"
@@ -46,9 +47,17 @@ func (p *controlRunPlanProjection) Project(ctx context.Context, state tools.Plan
 	}
 	var projection control.RunPlanProjection
 	var err error
-	if state.Mode == "patch" {
+	effectiveMode := state.Mode
+	if effectiveMode == "" && p.isImplicitStepIDPatch(ctx, input) {
+		effectiveMode = "patch"
+	}
+	if effectiveMode == "patch" {
 		version, _ := kernel.CurrentRunExecutionPlan(ctx)
-		projection, err = p.coordinator.srv.Control.PatchRunPlan(ctx, p.identity.TenantID, p.run.ID, version, state.Explanation, input)
+		if state.DisallowAcceptanceReview {
+			projection, err = p.coordinator.srv.Control.PatchRunPlanWithoutAcceptanceReview(ctx, p.identity.TenantID, p.run.ID, version, state.Explanation, input)
+		} else {
+			projection, err = p.coordinator.srv.Control.PatchRunPlan(ctx, p.identity.TenantID, p.run.ID, version, state.Explanation, input)
+		}
 	} else {
 		projection, err = p.coordinator.srv.Control.SyncRunPlan(ctx, p.identity.TenantID, p.run.ID, state.Explanation, input)
 	}
@@ -241,4 +250,49 @@ func boundedReviewCriterion(value string) string {
 
 func (p *controlRunPlanProjection) ResolveVerification(ctx context.Context, binding verification.Binding, cwd string) (*verification.Binding, error) {
 	return p.coordinator.srv.Control.ResolveVerificationBinding(ctx, p.identity.TenantID, p.run.ID, binding, cwd)
+}
+
+func (p *controlRunPlanProjection) isImplicitStepIDPatch(ctx context.Context, input []control.RunPlanStepInput) bool {
+	if p == nil || p.coordinator == nil || p.coordinator.srv == nil || p.coordinator.srv.Control == nil || p.identity == nil || p.run == nil || len(input) == 0 {
+		return false
+	}
+	version, _ := kernel.CurrentRunExecutionPlan(ctx)
+	if version <= 0 {
+		return false
+	}
+	current, err := p.coordinator.srv.Control.LatestRunPlan(ctx, p.identity.TenantID, p.run.ID)
+	if err != nil || current == nil || current.Version != version || len(input) >= len(current.Steps) {
+		return false
+	}
+	indexByID := make(map[string]int, len(current.Steps))
+	for i, step := range current.Steps {
+		indexByID[step.StepID] = i
+	}
+	seen := make(map[string]bool, len(input))
+	lastIdx := -1
+	for _, item := range input {
+		id := strings.TrimSpace(item.StepID)
+		if id == "" || strings.TrimSpace(item.Step) != "" || strings.TrimSpace(item.Status) == "" || seen[id] {
+			return false
+		}
+		idx, ok := indexByID[id]
+		if !ok || idx <= lastIdx {
+			return false
+		}
+		seen[id] = true
+		lastIdx = idx
+	}
+	hasOmittedCompleted := false
+	for _, step := range current.Steps {
+		if seen[step.StepID] {
+			continue
+		}
+		if step.CancellationDisposition == "unfinished" {
+			return false
+		}
+		if step.Status == "completed" {
+			hasOmittedCompleted = true
+		}
+	}
+	return hasOmittedCompleted
 }

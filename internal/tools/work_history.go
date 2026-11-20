@@ -303,8 +303,12 @@ func (t *WorkInspectTool) Execute(args map[string]interface{}) (string, error) {
 			"next_steps": boundedWorkStrings(task.NextSteps, 6, 240),
 		},
 	}
+	workKeyConflict := false
 	if run.ID == scope.RunID {
 		result["selection_notice"] = "This is the current Run and it is already selected. Continue directly with its plan and evidence; work_select only accepts a different historical Run."
+	} else if srcKey, dstKey, conflict := t.store.CheckContinuationWorkKeyConflict(ctx, scope.ControlTenantID, scope.RunID, run.ID); conflict {
+		workKeyConflict = true
+		result["selection_notice"] = fmt.Sprintf("Inspection is read-only and did not attach this turn. This run belongs to %s, whereas the current request targets %s; do NOT call work_select with action resume on %s. Execute %s directly in the current run.", dstKey, srcKey, run.ID, srcKey)
 	} else if resumable, candidates, err := runIsResumable(ctx, t.store, scope.ControlTenantID, scope.PersonID, run); err != nil {
 		return "", err
 	} else if !resumable {
@@ -322,7 +326,7 @@ func (t *WorkInspectTool) Execute(args map[string]interface{}) (string, error) {
 			"choices":    boundedWorkStrings(control.ClarifyChoices(pendingClarify.Options), 8, 160),
 			"channel":    pendingClarify.Channel,
 		}
-		if run.ID != scope.RunID {
+		if run.ID != scope.RunID && !workKeyConflict {
 			result["selection_notice"] = fmt.Sprintf("%s This run has pending clarification %s (%q); if the user's message answers it, pass clarify_id=%q and answer to work_select with action resume. Selection without an answer will not claim or expire a parked question.",
 				result["selection_notice"], pendingClarify.ID, workBound(pendingClarify.Question, 160), pendingClarify.ID)
 		}

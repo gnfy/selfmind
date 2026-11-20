@@ -70,6 +70,14 @@ func (s *processSurface) Update(event processEvent) processEffects {
 	switch event.kind {
 	case processStreamDelta:
 		effects := processEffects{}
+		if event.phase == llm.AssistantPhaseFinalAnswer &&
+			s.livePhase != llm.AssistantPhaseFinalAnswer &&
+			s.hasStreamContent() &&
+			isSameOrExpandedAssistantText(s.streamContent(), event.content) {
+			s.livePhase = llm.AssistantPhaseFinalAnswer
+			s.assistantText = event.content
+			return effects
+		}
 		if event.phase != llm.AssistantPhaseUnspecified &&
 			s.livePhase != llm.AssistantPhaseUnspecified &&
 			event.phase != s.livePhase && s.hasStreamContent() {
@@ -139,7 +147,7 @@ func (s *processSurface) Update(event processEvent) processEffects {
 		if phase == llm.AssistantPhaseFinalAnswer &&
 			s.livePhase == llm.AssistantPhaseCommentary &&
 			strings.TrimSpace(event.content) != "" &&
-			strings.TrimSpace(event.content) != strings.TrimSpace(s.streamContent()) {
+			!isSameOrExpandedAssistantText(s.streamContent(), event.content) {
 			if narration, ok := s.resolveAssistant(llm.AssistantPhaseCommentary, ""); ok {
 				effects.commits = append(effects.commits, narration)
 			}
@@ -283,6 +291,24 @@ func (s *processSurface) hasStreamContent() bool {
 
 func (s *processSurface) streamContent() string {
 	return strings.TrimSpace(s.assistantText)
+}
+
+func isSameOrExpandedAssistantText(streamed, finalContent string) bool {
+	streamed = strings.TrimSpace(streamed)
+	finalContent = strings.TrimSpace(finalContent)
+	if streamed == "" || finalContent == "" {
+		return false
+	}
+	if streamed == finalContent || strings.HasPrefix(finalContent, streamed) {
+		return true
+	}
+	if strings.Join(strings.Fields(streamed), " ") == strings.Join(strings.Fields(finalContent), " ") {
+		return true
+	}
+	if strings.ReplaceAll(finalContent, "\n\n", "") == strings.ReplaceAll(streamed, "\n\n", "") {
+		return true
+	}
+	return false
 }
 
 func (s *processSurface) resolveAssistant(phase llm.AssistantPhase, authoritative string) (ChatMessage, bool) {

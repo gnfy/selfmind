@@ -247,10 +247,40 @@ func TestStepAssessmentHandlesSupersededStaleChecksAndSecondaryCaveatNotes(t *te
 		{EvidenceRefs: []string{"toolcall-prior-99", "toolcall-12-0"}, Result: "met", Reason: "Step 3 passed (unstepped primary with prior-Run ref)."},
 		{EvidenceRefs: []string{"toolcall-6-0"}, Result: "not_met", Reason: "Earlier attempt before fix is superseded by toolcall-10-0."},
 		{EvidenceRefs: []string{"toolcall-10-0"}, Result: "not_met", Reason: "Secondary caveat note on already-assessed step."},
+		{StepID: "step-2", EvidenceRefs: []string{"toolcall-10-0"}, Result: "not_met", Reason: "Stepped secondary caveat note on already-assessed step."},
+		{StepID: "step-2", Result: "unknown", Reason: "Stepped unreferenced caveat note on already-assessed step."},
 		{EvidenceRefs: []string{"toolcall-12-0"}, Result: "unknown", Reason: "Secondary caveat note on unstepped primary step-3."},
 		{Result: "unknown", Reason: "Unreferenced boundary disclaimer alongside step assessments."},
 	}, []Check{staleAttempt, freshAttempt, otherStepCheck}, mutations, req)
 	if err != nil || !p.ReviewComplete || len(p.Conditions) != 2 {
 		t.Fatalf("superseded stale check or secondary caveat note rejected: %+v / %v", p, err)
+	}
+}
+
+func TestStaleNonRequiredStaticObservationDoesNotBlockWhenRequiredStepPassed(t *testing.T) {
+	deps := []string{"/workspace/target.go"}
+	inspectObs := observedAssessmentCheck("read-step-1", "step-1", "step-1", 0)
+	inspectObs.StartedAt, inspectObs.FinishedAt = 10, 15
+	inspectObs.Observation = &Observation{Kind: "static", CWD: "/workspace"}
+	inspectObs.Binding.LocalDependencies = &deps
+	inspectObs.Binding.ResolvedLocalDependencies = deps
+
+	mutations := []Mutation{{Path: "/workspace/target.go", FinishedAt: 20}}
+
+	verifyCheck := observedAssessmentCheck("verify-step-2", "step-2", "step-2", 0)
+	verifyCheck.StartedAt, verifyCheck.FinishedAt = 30, 35
+	verifyCheck.Binding.LocalDependencies = &deps
+	verifyCheck.Binding.ResolvedLocalDependencies = deps
+
+	req := map[string]AssessmentRequirement{
+		"step-1": {Criterion: "inspect target.go", PositiveRequired: false},
+		"step-2": {Criterion: "target.go compiles and tests pass", PositiveRequired: true},
+	}
+
+	p, err := ProjectAssessments("run", []Assessment{
+		{StepID: "step-2", EvidenceRefs: []string{"verify-step-2"}, Result: "met", Reason: "Verification passed after edit."},
+	}, []Check{inspectObs, verifyCheck}, mutations, req)
+	if err != nil || !p.ReviewComplete {
+		t.Fatalf("stale non-required static observation blocked completion: %+v / %v", p, err)
 	}
 }

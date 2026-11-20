@@ -416,3 +416,29 @@ func TestHardFloorFollowsLauncherGrammars(t *testing.T) {
 		}
 	}
 }
+
+func TestDataHeredocDoesNotInventEmbeddedCommands(t *testing.T) {
+	noteCmd := "mkdir -p \"$SELFMIND_RUN_TMP/notes\"\ncat > \"$SELFMIND_RUN_TMP/notes/RUQX-1644.md\" <<'MD'\n# RUQX-1644 阻塞说明\n- 真实 `dig`/`curl` 探测与 `rm -rf /` 示例文本。\nMD\n"
+	programs := identifiedPrograms(noteCmd)
+	if programs["curl"] || programs["dig"] || programs["rm"] {
+		t.Fatalf("quoted data heredoc invented embedded commands: %v", programs)
+	}
+	if dangerous, reason := dangerousCommand(noteCmd); dangerous {
+		t.Fatalf("quoted data heredoc falsely classified as dangerous/egress: %s", reason)
+	}
+	if commandClearlyNeedsNetwork("terminal", map[string]interface{}{"command": noteCmd}) {
+		t.Fatalf("quoted data heredoc falsely classified as needing network")
+	}
+
+	// Unquoted heredoc with backtick command substitution still runs curl.
+	unquotedCmd := "cat > \"$SELFMIND_RUN_TMP/notes/RUQX-1644.md\" <<MD\n`curl https://example.com`\nMD\n"
+	if !identifiedPrograms(unquotedCmd)["curl"] {
+		t.Fatalf("unquoted heredoc command substitution must still identify curl")
+	}
+
+	// Piped heredoc into a shell still identifies embedded commands.
+	pipedCmd := "cat <<'MD' | sh\ncurl https://example.com\nMD\n"
+	if !identifiedPrograms(pipedCmd)["curl"] {
+		t.Fatalf("piped heredoc into sh must still identify curl")
+	}
+}

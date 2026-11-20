@@ -482,7 +482,21 @@ func coerceValue(param string, val interface{}, targetType string) (interface{},
 			return v, nil
 		}
 	case "string":
-		return fmt.Sprintf("%v", val), nil
+		switch v := val.(type) {
+		case string:
+			return v, nil
+		case map[string]interface{}:
+			for _, key := range []string{"label", "text", "title", "option", "value", "name"} {
+				if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s), nil
+				}
+			}
+			return val, nil
+		case []interface{}:
+			return val, nil
+		default:
+			return fmt.Sprintf("%v", val), nil
+		}
 	case "array":
 		if s, ok := val.(string); ok {
 			var out []interface{}

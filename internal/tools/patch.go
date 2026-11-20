@@ -654,7 +654,7 @@ func NewPatchTool() *PatchTool {
 	return &PatchTool{
 		BaseTool: BaseTool{
 			name:        "patch",
-			description: "Apply V4A-format patches to multiple files. Use this instead of sed/awk for precise file edits. Supports: Update (find+replace with fuzzy matching), Add (create new file), Delete, and Move. Performs two-phase validation before applying any changes.",
+			description: "Apply V4A-format patches to files. Keep Update hunks minimal (changed lines + 1-3 context lines, <4KB total) instead of full-file replacements. Supports Update, Add, Delete, and Move with two-phase validation before applying changes.",
 			schema: ToolSchema{
 				Type: "object",
 				Properties: map[string]PropertyDef{

@@ -124,6 +124,31 @@ func (s *Store) applyRunCompletionTx(ctx context.Context, tx *sql.Tx, candidate 
 	if version != candidate.input.ExpectedPlanVersion {
 		return verification.AssessmentProjection{}, &completionContextChangedError{"Accepted Plan changed before completion; reconsider its current state"}
 	}
+	if candidate.input.Status == "done" && len(candidate.input.PlanPatch) == 0 && plan != nil {
+		pendingCount := 0
+		var inProgress []RunPlanStep
+		for _, step := range plan.Steps {
+			switch step.Status {
+			case "pending":
+				pendingCount++
+			case "in_progress":
+				inProgress = append(inProgress, step)
+			}
+		}
+		if pendingCount == 0 && len(inProgress) == 1 {
+			openStep := inProgress[0]
+			assessedMet := false
+			for _, a := range candidate.input.Assessments {
+				if (a.StepID == openStep.StepID || a.Target == openStep.StepID) && a.Result == "met" {
+					assessedMet = true
+					break
+				}
+			}
+			if assessedMet {
+				candidate.input.PlanPatch = []RunPlanStepInput{{StepID: openStep.StepID, Status: "completed"}}
+			}
+		}
+	}
 	if err = validateFinalPlanPatch(plan, candidate.input.PlanPatch); err != nil {
 		return verification.AssessmentProjection{}, &conditionAssessmentInputError{err}
 	}

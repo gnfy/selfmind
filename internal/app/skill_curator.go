@@ -67,7 +67,7 @@ func NewConfiguredSkillCurator(mem *memory.MemoryManager, cfg *config.Config, te
 		log.Warn("skill curator disabled: resolve skill storage", "error", err)
 		return nil
 	}
-	budget := kernel.RuntimeContextBudgetForContextTokens(codingContextLength(cfg))
+	budget := curatedSkillRuntimeBudget(codingContextLength(cfg))
 	reasoning := ""
 	if runtime, err := ResolveModelRuntime(context.Background(), cfg, string(llm.RoleSkillCurator)); err == nil {
 		reasoning = runtime.ReasoningEffort
@@ -326,7 +326,7 @@ func (c *llmSkillCurator) ApplySkillCuration(ctx context.Context, tenantID, payl
 
 func (c *llmSkillCurator) runtimeBudget() kernel.RuntimeContextBudget {
 	if c == nil || c.budget.SkillMainBytes <= 0 || c.budget.SkillMainTokens <= 0 {
-		return kernel.DefaultRuntimeContextBudget()
+		return curatedSkillRuntimeBudget(0)
 	}
 	return c.budget
 }

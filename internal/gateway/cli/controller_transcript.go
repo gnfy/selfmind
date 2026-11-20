@@ -52,9 +52,13 @@ func (m *uiModel) applyProcessEffects(effects processEffects) {
 		}
 		if message.Role == "assistant" && len(m.messages) > 0 {
 			last := &m.messages[len(m.messages)-1]
-			samePhase := last.AssistantPhase == message.AssistantPhase || last.AssistantPhase == llm.AssistantPhaseUnspecified
-			if last.Role == "assistant" && !last.IsError && samePhase && strings.TrimSpace(last.Content) == strings.TrimSpace(message.Content) {
-				if last.AssistantPhase == llm.AssistantPhaseUnspecified {
+			sameOrUpgradedPhase := last.AssistantPhase == message.AssistantPhase ||
+				last.AssistantPhase == llm.AssistantPhaseUnspecified ||
+				message.AssistantPhase == llm.AssistantPhaseUnspecified ||
+				last.AssistantPhase == llm.AssistantPhaseFinalAnswer ||
+				(last.AssistantPhase == llm.AssistantPhaseCommentary && message.AssistantPhase == llm.AssistantPhaseFinalAnswer)
+			if last.Role == "assistant" && !last.IsError && sameOrUpgradedPhase && strings.TrimSpace(last.Content) == strings.TrimSpace(message.Content) {
+				if last.AssistantPhase == llm.AssistantPhaseUnspecified || message.AssistantPhase == llm.AssistantPhaseFinalAnswer {
 					last.AssistantPhase = message.AssistantPhase
 				}
 				if !last.Committed {
@@ -109,7 +113,10 @@ func (m *uiModel) appendAssistantResponse(content string, phases ...llm.Assistan
 	}
 	if len(m.messages) > 0 {
 		last := &m.messages[len(m.messages)-1]
-		if last.Role == "assistant" && !last.IsError && last.AssistantPhase == phase && strings.TrimSpace(last.Content) == content {
+		sameOrUpgradedPhase := last.AssistantPhase == phase ||
+			last.AssistantPhase == llm.AssistantPhaseUnspecified ||
+			(last.AssistantPhase == llm.AssistantPhaseCommentary && phase == llm.AssistantPhaseFinalAnswer)
+		if last.Role == "assistant" && !last.IsError && sameOrUpgradedPhase && strings.TrimSpace(last.Content) == content {
 			return
 		}
 		// Never merge into a committed cell — in hybrid mode it already lives in
@@ -149,6 +156,17 @@ func (m *uiModel) commitLiveStream(content string) bool {
 
 func (m *uiModel) clearLiveStream() {
 	m.processState().ClearStream()
+}
+
+func (m *uiModel) flushStaleLiveStream() {
+	if !m.processState().HasStreamContent() {
+		return
+	}
+	phase := m.processState().livePhase
+	if phase == llm.AssistantPhaseUnspecified {
+		phase = llm.AssistantPhaseCommentary
+	}
+	m.finalizeLiveStream("", phase)
 }
 
 func (m *uiModel) finalizeLiveStream(finalContent string, phases ...llm.AssistantPhase) bool {

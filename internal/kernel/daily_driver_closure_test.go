@@ -347,3 +347,90 @@ func TestMalformedFinishArgumentsCanBeCorrectedBeforeDispatch(t *testing.T) {
 		t.Fatalf("finish result = %q", answer)
 	}
 }
+
+func TestTailInProgressStepAutoClosesAfterActionExecution(t *testing.T) {
+	provider := &boundaryProvider{responses: []llm.ChatResponse{
+		{FinishReason: "tool_calls", ToolCalls: []llm.ToolCall{{
+			ID: "p1", Function: "update_plan",
+			Args: `{"plan":[{"step":"Inspect current state","status":"completed"},{"step":"Verify final output","status":"in_progress"}]}`,
+		}}},
+		{FinishReason: "tool_calls", ToolCalls: []llm.ToolCall{{
+			ID: "r1", Function: "read_file", Args: `{"path":"a.txt"}`,
+		}}},
+		{Content: "Verified final output.", FinishReason: "stop"},
+	}}
+	backend := &projectingPlanBackend{}
+	agent := NewAgent(memory.NewMemoryManager(&mockStorage{}), backend, provider, "helpful", 6, 1, nil)
+	events := make(chan string, 64)
+	persistedCalls := 0
+	ctx := WithTaskStrategy(WithEventChannel(context.Background(), events), DefaultTaskStrategy())
+	ctx = WithTailPlanStepCompleter(ctx, func(_ context.Context, stepID string) (string, error) {
+		persistedCalls++
+		return fmt.Sprintf(`{"changed":true,"plan":[{"step_id":"step-1","step":"Inspect current state","status":"completed"},{"step_id":%q,"step":"Verify final output","status":"completed"}]}`, stepID), nil
+	})
+	answer, _, err := agent.RunConversation(ctx, "test", "cli", "inspect and verify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(events)
+	if answer != "Verified final output." || len(provider.requests) != 3 {
+		t.Fatalf("answer=%q requests=%d, want 3 requests without extra plan_repair round", answer, len(provider.requests))
+	}
+	if persistedCalls != 1 {
+		t.Fatalf("tail plan step completer calls = %d, want 1", persistedCalls)
+	}
+	reason := ""
+	planUpdatedCount := 0
+	for raw := range events {
+		if event, ok := DecodeAgentEvent(raw); ok {
+			if event.Type == "turn.completed" {
+				reason, _ = event.Payload["completion_reason"].(string)
+			}
+			if event.Type == "plan.updated" {
+				planUpdatedCount++
+			}
+		}
+	}
+	if reason != "completed" {
+		t.Fatalf("completion_reason = %q, want completed", reason)
+	}
+	if planUpdatedCount < 2 {
+		t.Fatalf("plan.updated events = %d, want >= 2 (initial update_plan + auto-closed tail step)", planUpdatedCount)
+	}
+}
+
+func TestTailInProgressStepWithVerificationRequiredDoesNotAutoCloseWithoutRepair(t *testing.T) {
+	provider := &boundaryProvider{responses: []llm.ChatResponse{
+		{FinishReason: "tool_calls", ToolCalls: []llm.ToolCall{{
+			ID: "p1", Function: "update_plan",
+			Args: `{"plan":[{"step":"Inspect current state","status":"completed"},{"step":"Verify final output","status":"in_progress","verification_required":true,"success_criteria":"Output verified"}]}`,
+		}}},
+		{FinishReason: "tool_calls", ToolCalls: []llm.ToolCall{{
+			ID: "r1", Function: "read_file", Args: `{"path":"a.txt"}`,
+		}}},
+		{Content: "Premature stop before closing verification_required step.", FinishReason: "stop"},
+		{FinishReason: "tool_calls", ToolCalls: []llm.ToolCall{{
+			ID: "p2", Function: "update_plan",
+			Args: `{"plan":[{"step":"Inspect current state","status":"completed"},{"step":"Verify final output","status":"completed","verification_required":true,"success_criteria":"Output verified"}]}`,
+		}}},
+		{Content: "Verified and closed.", FinishReason: "stop"},
+	}}
+	backend := &projectingPlanBackend{}
+	agent := NewAgent(memory.NewMemoryManager(&mockStorage{}), backend, provider, "helpful", 6, 1, nil)
+	persistedCalls := 0
+	ctx := WithTaskStrategy(context.Background(), DefaultTaskStrategy())
+	ctx = WithTailPlanStepCompleter(ctx, func(_ context.Context, stepID string) (string, error) {
+		persistedCalls++
+		return "", nil
+	})
+	answer, _, err := agent.RunConversation(ctx, "test", "cli", "inspect and verify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persistedCalls != 0 {
+		t.Fatalf("verification_required step must not auto-close, completer calls = %d", persistedCalls)
+	}
+	if len(provider.requests) != 5 || answer != "Verified and closed." {
+		t.Fatalf("expected plan_repair round to close verification_required step: requests=%d answer=%q", len(provider.requests), answer)
+	}
+}

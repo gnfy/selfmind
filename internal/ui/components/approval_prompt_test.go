@@ -41,12 +41,19 @@ func TestApprovalPromptViewRendersPanel(t *testing.T) {
 		"Yes, proceed",
 		"No, continue without making edits",
 		"esc to cancel",
+		"ctrl+g composer",
 		"(y)", "(n)",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("panel missing %q:\n%s", want, view)
 		}
 	}
+	p.SetComposerFocused(true)
+	focusedView := p.View(80)
+	if !strings.Contains(focusedView, "composer focused (y/n paused)") {
+		t.Errorf("focused panel missing paused shortcut hint:\n%s", focusedView)
+	}
+	p.SetComposerFocused(false)
 	// The cursor marker sits on the first option by default.
 	lines := strings.Split(view, "\n")
 	marked := -1
@@ -180,4 +187,12 @@ func TestTruncateMiddle(t *testing.T) {
 // measure only visible content.
 func stripANSIForTest(s string) string {
 	return ansi.Strip(s)
+}
+
+func TestApprovalPromptNarrowFooterPreservesEscAndCtrlG(t *testing.T) {
+	p := NewApprovalPrompt("terminal", "git status", "inspect repository status")
+	view := stripANSIForTest(p.View(50))
+	if !strings.Contains(view, "esc cancel") || !strings.Contains(view, "ctrl+g") {
+		t.Fatalf("narrow approval prompt lost esc or ctrl+g hint:\n%s", view)
+	}
 }

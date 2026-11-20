@@ -35,13 +35,18 @@ func verificationBindingProperties() map[string]PropertyDef {
 		"target":             {Type: "string", Description: "Exact artifact or operation for a standalone check. Omit to inherit from step_id or replaces. With criterion but no step_id, the check is standalone and cannot complete a Plan step."},
 		"replaces":           {Type: "string", Description: "Evidence id of the check being corrected in this Run. Supply reason and keep cwd; omit criterion, target and step_id to inherit them."},
 		"reason":             {Type: "string", Description: "Required with replaces: why this method checks the same unchanged condition."},
-		"local_dependencies": {Type: "array", Items: &PropertyDef{Type: "string"}, Description: "Local files or directories read by this observation method whose changes can invalidate its result, including source, configuration and check scripts. Relative to cwd. Use [] only for a direct external observation independent of local files. Omission conservatively depends on all local changes; on replacement, omission inherits the prior declaration while an explicit value describes the corrected method. Declaring inputs does not prove the criterion or grant permission."},
+		"local_dependencies": {Type: "array", Items: &PropertyDef{Type: "string"}, Description: "Local files or directories read by this check (relative to cwd) whose edits invalidate its result; list specific paths so unrelated writes do not mark it stale. Pass [] for external/remote checks independent of local files. Omission depends on all local changes (or inherits on replacement). Declaring inputs does not prove the criterion or grant permission."},
 	}
 }
 
 func normalizeVerificationArgs(args map[string]interface{}) (map[string]interface{}, error) {
 	out := make(map[string]interface{}, len(args)+6)
 	for key, value := range args {
+		if key == "command_kind" {
+			if _, isStr := value.(string); isStr {
+				continue
+			}
+		}
 		out[key] = value
 	}
 	raw, exists := out["check"]
@@ -122,9 +127,9 @@ func prepareVerificationBinding(args map[string]interface{}) (*verification.Bind
 		}
 		if resolved != nil {
 			// The storage resolver retains legacy adoption behavior. A tool
-			// caller explicitly replacing evidence must not silently become a
-			// fresh observation (for example after changing cwd).
-			if b.Replaces != "" && resolved.Replaces != b.Replaces {
+			// caller explicitly replacing evidence without selecting a step_id
+			// must not silently become a fresh observation (for example after changing cwd).
+			if b.Replaces != "" && resolved.Replaces != b.Replaces && b.StepID == "" {
 				return nil, fmt.Errorf("verification replacement must preserve its recorded condition, target and working directory; for a new Plan observation, pass step_id without replaces")
 			}
 			b = *resolved
@@ -189,6 +194,19 @@ func resolveVerificationDependencies(args map[string]interface{}, b *verificatio
 						}
 					}
 					if _, stillErr := os.Stat(candidate); stillErr != nil {
+						if subdir := leadingCommandSubdir(stringArg(args, "command")); subdir != "" {
+							alt := filepath.Join(cwd, subdir, cleanRaw)
+							if filepath.IsAbs(subdir) {
+								alt = filepath.Join(subdir, cleanRaw)
+							}
+							if alt != candidate {
+								if _, altErr := os.Stat(alt); altErr == nil {
+									candidate = alt
+								}
+							}
+						}
+					}
+					if _, stillErr := os.Stat(candidate); stillErr != nil {
 						if scope, ok := currentExecutionScope(args); ok && strings.TrimSpace(scope.WorkspaceRoot) != "" {
 							if alt := filepath.Join(scope.WorkspaceRoot, cleanRaw); alt != candidate {
 								if _, altErr := os.Stat(alt); altErr == nil {
@@ -229,4 +247,63 @@ func resolveVerificationDependencies(args map[string]interface{}, b *verificatio
 		}
 	}
 	return nil
+}
+
+func leadingCommandSubdir(command string) string {
+	trimmed := strings.TrimSpace(command)
+	if strings.HasPrefix(trimmed, "git -C ") || strings.HasPrefix(trimmed, "git\t-C ") {
+		rest := strings.TrimSpace(trimmed[len("git"):])
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "-C"))
+		if dir := firstCommandPathToken(rest); dir != "" {
+			return cleanCommandSubdir(dir)
+		}
+	}
+	if !strings.HasPrefix(trimmed, "cd ") && !strings.HasPrefix(trimmed, "cd\t") {
+		return ""
+	}
+	rest := strings.TrimSpace(trimmed[2:])
+	sep := -1
+	for _, token := range []string{"&&", ";"} {
+		if idx := strings.Index(rest, token); idx > 0 && (sep < 0 || idx < sep) {
+			sep = idx
+		}
+	}
+	if sep <= 0 {
+		return ""
+	}
+	dir := strings.Trim(strings.TrimSpace(rest[:sep]), `"'`)
+	return cleanCommandSubdir(dir)
+}
+
+func firstCommandPathToken(rest string) string {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return ""
+	}
+	if rest[0] == '"' || rest[0] == '\'' {
+		quote := rest[0]
+		if end := strings.IndexByte(rest[1:], quote); end >= 0 {
+			return rest[1 : 1+end]
+		}
+		return ""
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func cleanCommandSubdir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(dir)
+	if filepath.IsAbs(cleaned) {
+		return cleaned
+	}
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return cleaned
 }

@@ -93,4 +93,24 @@ func TestApprovalResumeFingerprintBindsActionAndStableExecutionIdentity(t *testi
 	if one == changedAction || one == changedIdentity {
 		t.Fatalf("fingerprint failed to bind action/identity: base=%q action=%q identity=%q", one, changedAction, changedIdentity)
 	}
+	repointedThread := base
+	repointedThread.TaskID = "continued-work-thread"
+	afterDirectClaim := approvalResumeFingerprint("terminal", map[string]interface{}{"command": "git status"}, repointedThread, "fs=workspace")
+	if one != afterDirectClaim {
+		t.Fatalf("mutable thread re-point after work_select changed resume fingerprint: before=%q after=%q", one, afterDirectClaim)
+	}
+}
+
+func TestUpdateExecutionScopeTaskIDUpdatesPersonAndRunScopeEntries(t *testing.T) {
+	cleanup := SetExecutionScope("person-claim", ExecutionScope{
+		TenantID: "default", PersonID: "person-claim", TaskID: "task-placeholder", RunID: "run-claim",
+		WorkspaceRoot: t.TempDir(),
+	})
+	defer cleanup()
+	UpdateExecutionScopeTaskID("run-claim", "task-continued")
+	ctx := WithExecutionScopeKey(context.Background(), ExecutionScopeKeyForRun("run-claim"))
+	scope, ok := currentExecutionScope(map[string]interface{}{"_tenant_id": "person-claim", "_context": ctx})
+	if !ok || scope.TaskID != "task-continued" {
+		t.Fatalf("expected updated TaskID task-continued, got ok=%v scope=%+v", ok, scope)
+	}
 }

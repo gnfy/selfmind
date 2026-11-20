@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"selfmind/internal/control"
 	"selfmind/internal/control/controltest"
 	"selfmind/internal/gateway/api"
 	"selfmind/internal/tools"
@@ -32,16 +31,16 @@ func TestHumanConstraintsReachSmartJudgeWithWholeProposal(t *testing.T) {
 			}
 			judge := &promptCapturingJudge{reply: `{"risk_level":"low","user_authorization":"high","outcome":"approve","rationale":"Inspect the accepted release."}`}
 			server := &Server{Control: store, DefaultTenantID: "default", ApprovalJudge: judge}
-			run := &control.Run{ID: "mixed-intent", Channel: "cli"}
+			task, run := newExactOfferReply(t, store, identity, offer, user)
 			req := api.MessageRequest{Content: user, Channel: "cli", ApprovalMode: "smart"}
-			intent := server.coordinator().intentSnapshotWithOffer(ctx, identity, nil, run, nil, req, "cli")
+			intent := server.coordinator().intentSnapshotWithOffer(ctx, identity, task, run, nil, req, "cli")
 			if intent.HasExplicitDeny() || len(intent.DenyScopes) > 0 {
 				t.Fatal("natural language became a deterministic permission rule")
 			}
 			if intent.PriorAssistantOffer != offer || intent.AuthorizationEvidenceIncomplete {
 				t.Fatal("complete proposal was lost")
 			}
-			cleanup := server.coordinator().installExecutionScope(ctx, identity, nil, run, nil, req)
+			cleanup := server.coordinator().installExecutionScope(ctx, identity, task, run, nil, req)
 			defer cleanup()
 			ran := false
 			exec := tools.SmartApprovalMiddleware("")(func(map[string]interface{}) (string, error) { ran = true; return "observed", nil })

@@ -76,10 +76,26 @@ func (t *ClarifyTool) Execute(args map[string]interface{}) (string, error) {
 
 	var choices []string
 	if c, ok := args["choices"].([]interface{}); ok && c != nil {
-		for _, v := range c {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				choices = append(choices, strings.TrimSpace(s))
+		for i, v := range c {
+			if m, isMap := v.(map[string]interface{}); isMap {
+				extracted := ""
+				for _, key := range []string{"label", "text", "title", "option", "value", "name"} {
+					if s, ok := m[key].(string); ok && strings.TrimSpace(s) != "" {
+						extracted = strings.TrimSpace(s)
+						break
+					}
+				}
+				if extracted == "" {
+					return "", fmt.Errorf("choices[%d] must be a non-empty string", i)
+				}
+				v = extracted
 			}
+			s, ok := v.(string)
+			trimmed := strings.TrimSpace(s)
+			if !ok || trimmed == "" || strings.HasPrefix(trimmed, "map[") {
+				return "", fmt.Errorf("choices[%d] must be a non-empty plain string", i)
+			}
+			choices = append(choices, trimmed)
 		}
 		if len(choices) > MaxChoices {
 			choices = choices[:MaxChoices]

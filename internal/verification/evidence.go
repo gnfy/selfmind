@@ -210,7 +210,7 @@ func Latest(checks []Check) []Check {
 						(existing.Binding.Target == c.Binding.Target || existing.Binding.Target == existing.Binding.StepID || c.Binding.Target == c.Binding.StepID)
 					if existingKey != key &&
 						ValidBinding(existing.Binding) && existing.Binding.Version == 3 &&
-						existing.Binding.StepID == c.Binding.StepID &&
+						(existing.Binding.StepID == c.Binding.StepID || (existing.Binding.StepID == "" && existing.Status != "succeeded" && strings.TrimSpace(existing.CWD) == strings.TrimSpace(c.CWD))) &&
 						sameAssessmentSource(existing.Source, c.Source) &&
 						existing.FinishedAt > 0 && existing.FinishedAt <= c.StartedAt &&
 						(unresolvedFixed ||
@@ -225,6 +225,22 @@ func Latest(checks []Check) []Check {
 			// Bound attempts only supersede by explicit reference. This also keeps an
 			// invalid/future binding from inheriting legacy command-based replacement.
 			key += fmt.Sprintf("\x00%d\x00%s\x00%s\x00%s\x00%d", c.Binding.Version, c.Binding.Criterion, c.Binding.Target, c.ToolCallID, c.StartedAt)
+			if c.Binding.Replaces == "" && ValidBinding(c.Binding) && c.Binding.StepID == "" && c.Binding.Criterion != "" && c.Binding.Target != "" && c.Status == "succeeded" {
+				for existingKey, existing := range latest {
+					if existingKey != key &&
+						existing.Status != "succeeded" &&
+						ValidBinding(existing.Binding) &&
+						existing.Binding.Version == c.Binding.Version &&
+						existing.Binding.StepID == "" &&
+						existing.Binding.Criterion == c.Binding.Criterion &&
+						existing.Binding.Target == c.Binding.Target &&
+						strings.TrimSpace(existing.CWD) == strings.TrimSpace(c.CWD) &&
+						sameAssessmentSource(existing.Source, c.Source) &&
+						existing.FinishedAt > 0 && existing.FinishedAt <= c.StartedAt {
+						delete(latest, existingKey)
+					}
+				}
+			}
 		}
 		old, ok := latest[key]
 		if !seenKeys[key] {

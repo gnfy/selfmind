@@ -28,6 +28,7 @@ func (c *RunCoordinator) selectCurrentRunPlan(ctx context.Context, task *control
 				SuccessCriteria: step.SuccessCriteria, VerificationRequired: step.VerificationRequired,
 				CancellationDisposition: step.CancellationDisposition, CancellationReason: step.CancellationReason, UserTakeoverQuote: step.UserTakeoverQuote,
 				ReplacementStepID: step.ReplacementStepID, ScopeChangeQuote: step.ScopeChangeQuote,
+				RelatedTaskID: step.RelatedTaskID, WorkUnitID: step.WorkUnitID, WorkUnit: step.WorkUnit,
 			})
 		}
 	}

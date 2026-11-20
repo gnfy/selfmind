@@ -474,6 +474,7 @@ func shellWriteTargets(redirs []*syntax.Redirect, src string) []string {
 // command. It cannot keep a quoted value in one word, so it never stands alone
 // where the shell's own reading is available.
 func fieldCommands(payload string, depth int) []readCommand {
+	payload = stripDataHeredocBodies(payload)
 	var commands []readCommand
 	for _, segment := range splitTopLevelSegments(payload) {
 		if fields := shellFields(segment); len(fields) > 0 {
@@ -533,6 +534,173 @@ func appendWithScript(commands []readCommand, command readCommand, depth int, sh
 func effectiveCommands(payload string) []readCommand {
 	shell, _ := shellCommands(payload, 0)
 	return append(shell, fieldCommands(payload, 0)...)
+}
+
+// stripDataHeredocBodies blanks out quoted heredoc bodies on standalone
+// data-writing statements (`cat > notes.md <<'MD'`, `tee notes.txt <<'EOF'`)
+// before the conservative field reader scans payload. A quoted heredoc is
+// never expanded by the shell, and `cat`/`tee` outside a pipeline or
+// substitution never execute their stdin, so backticks or command words in
+// markdown/text notes must not be misread as executable commands.
+func stripDataHeredocBodies(payload string) string {
+	if !strings.Contains(payload, "<<") {
+		return payload
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(payload), "")
+	if err != nil {
+		return payload
+	}
+	var spans [][2]int
+	collectDataHeredocSpans(file, false, payload, &spans)
+	if len(spans) == 0 {
+		return payload
+	}
+	buf := []byte(payload)
+	for _, span := range spans {
+		start, end := span[0], span[1]
+		if start < 0 || end > len(buf) || start >= end {
+			continue
+		}
+		for i := start; i < end; i++ {
+			if buf[i] != '\n' && buf[i] != '\r' {
+				buf[i] = ' '
+			}
+		}
+	}
+	return string(buf)
+}
+
+func collectDataHeredocSpans(node syntax.Node, inPipeOrSubst bool, payload string, spans *[][2]int) {
+	if node == nil {
+		return
+	}
+	switch n := node.(type) {
+	case *syntax.File:
+		for _, stmt := range n.Stmts {
+			collectDataHeredocSpans(stmt, inPipeOrSubst, payload, spans)
+		}
+	case *syntax.Block:
+		for _, stmt := range n.Stmts {
+			collectDataHeredocSpans(stmt, inPipeOrSubst, payload, spans)
+		}
+	case *syntax.Subshell:
+		for _, stmt := range n.Stmts {
+			collectDataHeredocSpans(stmt, inPipeOrSubst, payload, spans)
+		}
+	case *syntax.BinaryCmd:
+		piped := inPipeOrSubst || n.Op == syntax.Pipe || n.Op == syntax.PipeAll
+		collectDataHeredocSpans(n.X, piped, payload, spans)
+		collectDataHeredocSpans(n.Y, piped, payload, spans)
+	case *syntax.IfClause:
+		for _, stmt := range n.Cond {
+			collectDataHeredocSpans(stmt, inPipeOrSubst, payload, spans)
+		}
+		for _, stmt := range n.Then {
+			collectDataHeredocSpans(stmt, inPipeOrSubst, payload, spans)
+		}
+		if n.Else != nil {
+			collectDataHeredocSpans(n.Else, inPipeOrSubst, payload, spans)
+		}
+	case *syntax.Stmt:
+		if !inPipeOrSubst && isNonExecutingHeredocWriter(n, payload) {
+			for _, redir := range n.Redirs {
+				if redir == nil || redir.Hdoc == nil {
+					continue
+				}
+				if (redir.Op == syntax.Hdoc || redir.Op == syntax.DashHdoc) && heredocDelimiterQuoted(redir.Word) {
+					*spans = append(*spans, [2]int{int(redir.Hdoc.Pos().Offset()), int(redir.Hdoc.End().Offset())})
+				}
+			}
+		}
+		if n.Cmd != nil {
+			collectDataHeredocSpans(n.Cmd, inPipeOrSubst, payload, spans)
+		}
+	}
+}
+
+func isNonExecutingHeredocWriter(stmt *syntax.Stmt, payload string) bool {
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok {
+		return false
+	}
+	for _, redir := range stmt.Redirs {
+		if redir != nil && redir.Word != nil && wordHasCommandOrProcSubst(redir.Word) {
+			return false
+		}
+	}
+	var words []string
+	var dynamic []bool
+	for _, assign := range call.Assigns {
+		w, dyn := shellAssignWord(assign, payload)
+		words = append(words, w)
+		dynamic = append(dynamic, dyn)
+	}
+	for _, word := range call.Args {
+		if wordHasCommandOrProcSubst(word) {
+			return false
+		}
+		w, dyn := shellWord(word, payload)
+		words = append(words, w)
+		dynamic = append(dynamic, dyn)
+	}
+	if len(words) == 0 {
+		return false
+	}
+	id := identifyCommand(words)
+	prog := id.program()
+	if id.Opaque || id.HasScript || len(id.Nested) > 0 || len(id.Layers) != 1 {
+		return false
+	}
+	if prog.index >= 0 && prog.index < len(dynamic) && dynamic[prog.index] {
+		return false
+	}
+	if prog.Name != "cat" && prog.Name != "tee" {
+		return false
+	}
+	for _, arg := range prog.Args {
+		if isScriptFileToken(arg) {
+			return false
+		}
+	}
+	for _, target := range shellWriteTargets(stmt.Redirs, payload) {
+		if isScriptFileToken(target) {
+			return false
+		}
+	}
+	return true
+}
+
+func wordHasCommandOrProcSubst(word *syntax.Word) bool {
+	if word == nil {
+		return false
+	}
+	found := false
+	syntax.Walk(word, func(node syntax.Node) bool {
+		switch node.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func heredocDelimiterQuoted(word *syntax.Word) bool {
+	if word == nil {
+		return false
+	}
+	for _, part := range word.Parts {
+		switch p := part.(type) {
+		case *syntax.SglQuoted, *syntax.DblQuoted:
+			return true
+		case *syntax.Lit:
+			if strings.Contains(p.Value, `\`) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // preparationCommands reads payload as the shell parses it, and by fields only

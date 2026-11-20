@@ -54,9 +54,18 @@ func validateCuratedSkillPackageShape(content string, resources map[string]strin
 	return nil
 }
 
+const maxCuratedSkillContextTokens = 128000
+
+func curatedSkillRuntimeBudget(contextTokens int) kernel.RuntimeContextBudget {
+	if contextTokens > maxCuratedSkillContextTokens {
+		contextTokens = maxCuratedSkillContextTokens
+	}
+	return kernel.RuntimeContextBudgetForContextTokens(contextTokens)
+}
+
 func curatedSkillDelivery(content string, resources map[string]string, budget kernel.RuntimeContextBudget) kernel.SkillMainDelivery {
 	if budget.SkillMainBytes <= 0 || budget.SkillMainTokens <= 0 {
-		budget = kernel.DefaultRuntimeContextBudget()
+		budget = curatedSkillRuntimeBudget(0)
 	}
 	paths := make([]string, 0, len(resources))
 	for path := range resources {

@@ -117,6 +117,8 @@ type AssessmentProjection struct {
 	ReviewComplete bool
 }
 
+type conditionIdentity struct{ step, criterion, target, cwd string }
+
 func ProjectAssessments(runID string, input []Assessment, checks []Check, mutations []Mutation, requirements map[string]AssessmentRequirement) (AssessmentProjection, error) {
 	out := AssessmentProjection{State: "unassessed"}
 	if len(input) == 0 {
@@ -133,7 +135,7 @@ func ProjectAssessments(runID string, input []Assessment, checks []Check, mutati
 	}
 	covered := map[string]bool{}
 	seen := map[string]bool{}
-	type conditionIdentity struct{ step, criterion, target, cwd string }
+	seenOwner := map[string]conditionIdentity{}
 	conditions := map[conditionIdentity]Assessment{}
 	issues := &EvidenceIssuesError{}
 	for i, assessment := range input {
@@ -200,6 +202,10 @@ func ProjectAssessments(runID string, input []Assessment, checks []Check, mutati
 				return out, fmt.Errorf("finding has no bound observation identity")
 			}
 			if issue := observationIssue(ref, check, mutations); issue != nil {
+				if issue.Kind == "stale" && check.Observation != nil && check.Binding.StepID != "" && !requirements[check.Binding.StepID].PositiveRequired && hasOtherStepMetAssessment(i, check.Binding.StepID, input) {
+					invalidObservation = true
+					continue
+				}
 				issues.add(*issue)
 				invalidObservation = true
 				continue
@@ -236,12 +242,20 @@ func ProjectAssessments(runID string, input []Assessment, checks []Check, mutati
 			if prev.Result == assessment.Result && isSubsetStringSlice(refs, prev.EvidenceRefs) && sameAssessmentSource(prev.Source, first.Source) {
 				continue
 			}
-			if prev.Result == assessment.Result && duplicateRef == "" && sameAssessmentSource(prev.Source, first.Source) && len(prev.EvidenceRefs)+len(refs) <= 8 {
+			foreignDup := false
+			for key := range localSeen {
+				if seen[key] && seenOwner[key] != identity {
+					foreignDup = true
+					break
+				}
+			}
+			mergedRefs := mergeUniqueStrings(prev.EvidenceRefs, refs)
+			if prev.Result == assessment.Result && !foreignDup && sameAssessmentSource(prev.Source, first.Source) && len(mergedRefs) <= 8 {
 				for key := range localSeen {
 					seen[key] = true
+					seenOwner[key] = identity
 					covered[key] = assessment.Result != "unknown"
 				}
-				mergedRefs := append(append([]string(nil), prev.EvidenceRefs...), refs...)
 				prev.EvidenceRefs = mergedRefs
 				conditions[identity] = prev
 				for idx := range out.Conditions {
@@ -261,10 +275,19 @@ func ProjectAssessments(runID string, input []Assessment, checks []Check, mutati
 			if isRedundantSubsetOfRecordedCondition(assessment.Result, first.Source, refs, out.Conditions) {
 				continue
 			}
+			if mergedOwner, ok := coalesceOverlappingStepCondition(b.StepID, first.CWD, assessment.Result, first.Source, refs, localSeen, seen, seenOwner, conditions, &out); ok {
+				for key := range localSeen {
+					seen[key] = true
+					seenOwner[key] = mergedOwner
+					covered[key] = assessment.Result != "unknown"
+				}
+				continue
+			}
 			return out, fmt.Errorf("verification evidence %q has more than one assessment", duplicateRef)
 		}
 		for key := range localSeen {
 			seen[key] = true
+			seenOwner[key] = identity
 			covered[key] = assessment.Result != "unknown"
 		}
 		requirement, stepFound := requirements[b.StepID]
@@ -395,4 +418,78 @@ func assessmentReference(check Check, id string) string {
 		key += "\x00" + check.Binding.StepID
 	}
 	return key
+}
+
+func hasOtherStepMetAssessment(index int, stepID string, input []Assessment) bool {
+	for j, peer := range input {
+		if j != index && peer.Result == "met" && peer.StepID != "" && peer.StepID != stepID {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func coalesceOverlappingStepCondition(
+	stepID, cwd, result string,
+	source *CheckSource,
+	refs []string,
+	localSeen, seen map[string]bool,
+	seenOwner map[string]conditionIdentity,
+	conditions map[conditionIdentity]Assessment,
+	out *AssessmentProjection,
+) (conditionIdentity, bool) {
+	if stepID == "" {
+		return conditionIdentity{}, false
+	}
+	var owner conditionIdentity
+	hasOwner := false
+	for key := range localSeen {
+		if !seen[key] {
+			continue
+		}
+		kOwner := seenOwner[key]
+		if hasOwner && kOwner != owner {
+			return conditionIdentity{}, false
+		}
+		owner = kOwner
+		hasOwner = true
+	}
+	if !hasOwner || owner.step != stepID || owner.cwd != cwd {
+		return conditionIdentity{}, false
+	}
+	prev, exists := conditions[owner]
+	if !exists || prev.Result != result || !sameAssessmentSource(prev.Source, source) {
+		return conditionIdentity{}, false
+	}
+	mergedRefs := mergeUniqueStrings(prev.EvidenceRefs, refs)
+	if len(mergedRefs) > 8 {
+		return conditionIdentity{}, false
+	}
+	prev.EvidenceRefs = mergedRefs
+	conditions[owner] = prev
+	for idx := range out.Conditions {
+		if out.Conditions[idx].StepID == prev.StepID && out.Conditions[idx].Criterion == prev.Criterion && out.Conditions[idx].Target == prev.Target && out.Conditions[idx].CWD == prev.CWD && sameAssessmentSource(out.Conditions[idx].Source, prev.Source) {
+			out.Conditions[idx].EvidenceRefs = mergedRefs
+			break
+		}
+	}
+	return owner, true
 }

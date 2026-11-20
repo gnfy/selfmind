@@ -183,3 +183,91 @@ func TestBatchReadChildArgsNeverFabricatesNilCallID(t *testing.T) {
 		t.Fatal("parent prepared-invocation capability leaked into nested tool")
 	}
 }
+
+func TestBatchReadAcceptsRequestsAndPathsAliases(t *testing.T) {
+	ctx := context.Background()
+	var paths []string
+	tool := NewBatchReadTool(func(name string, args map[string]interface{}) (string, error) {
+		if name != "read_file" {
+			t.Fatalf("unexpected tool %q", name)
+		}
+		p, _ := args["path"].(string)
+		paths = append(paths, p)
+		return "content:" + p, nil
+	})
+	registry := NewRegistry()
+	registry.Register(tool)
+
+	if _, err := registry.PrepareToolArguments("batch_read", map[string]interface{}{
+		"requests": []interface{}{
+			map[string]interface{}{"tool": "read_file", "path": "a.go"},
+		},
+	}); err != nil {
+		t.Fatalf("PrepareToolArguments rejected requests alias: %v", err)
+	}
+	if _, err := tool.ExecuteContext(ctx, map[string]interface{}{
+		"requests": []interface{}{
+			map[string]interface{}{"tool": "read_file", "path": "a.go"},
+		},
+	}); err != nil {
+		t.Fatalf("ExecuteContext rejected requests alias: %v", err)
+	}
+
+	if _, err := registry.PrepareToolArguments("batch_read", map[string]interface{}{
+		"paths": []interface{}{"b.go", "c.go"},
+	}); err != nil {
+		t.Fatalf("PrepareToolArguments rejected paths alias: %v", err)
+	}
+	if _, err := tool.ExecuteContext(ctx, map[string]interface{}{
+		"paths": []interface{}{"b.go", "c.go"},
+	}); err != nil {
+		t.Fatalf("ExecuteContext rejected paths alias: %v", err)
+	}
+
+	if len(paths) != 3 || paths[0] != "a.go" || paths[1] != "b.go" || paths[2] != "c.go" {
+		t.Fatalf("dispatched paths = %v, want [a.go b.go c.go]", paths)
+	}
+
+	var inferredTools []string
+	inferTool := NewBatchReadTool(func(name string, args map[string]interface{}) (string, error) {
+		inferredTools = append(inferredTools, name)
+		return "ok", nil
+	})
+	inferRegistry := NewRegistry()
+	inferRegistry.Register(inferTool)
+	ops := map[string]interface{}{
+		"operations": []interface{}{
+			map[string]interface{}{"path": "a.go"},
+			map[string]interface{}{"path": ".", "pattern": "TODO"},
+		},
+	}
+	if _, err := inferRegistry.PrepareToolArguments("batch_read", ops); err != nil {
+		t.Fatalf("PrepareToolArguments rejected operations with inferred tools: %v", err)
+	}
+	if _, err := inferTool.ExecuteContext(ctx, ops); err != nil {
+		t.Fatalf("ExecuteContext rejected operations with inferred tools: %v", err)
+	}
+	if len(inferredTools) != 2 || inferredTools[0] != "read_file" || inferredTools[1] != "search_files" {
+		t.Fatalf("inferredTools = %v, want [read_file search_files]", inferredTools)
+	}
+
+	dispatched := 0
+	dedupTool := NewBatchReadTool(func(name string, args map[string]interface{}) (string, error) {
+		dispatched++
+		return "ok", nil
+	})
+	dedupCtx, used := kernel.WithNestedActionToolBudget(context.Background(), 2)
+	dedupOut, err := dedupTool.ExecuteContext(dedupCtx, map[string]interface{}{
+		"operations": []interface{}{
+			map[string]interface{}{"path": "a.go"},
+			map[string]interface{}{"tool": "read_file", "path": " a.go "},
+			map[string]interface{}{"tool": "read_file", "path": "b.go"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteContext deduplication: %v", err)
+	}
+	if dispatched != 2 || used() != 2 {
+		t.Fatalf("deduplicated dispatched=%d used=%d, want 2/2: %s", dispatched, used(), dedupOut)
+	}
+}

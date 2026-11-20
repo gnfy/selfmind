@@ -33,17 +33,24 @@ var ErrResumeTargetNotResumable = errors.New("parent run is not in a resumable s
 // The unique partial index idx_task_runs_parent_once remains the cross-process
 // backstop for the race this check cannot see.
 func validateResumeClaimTx(ctx context.Context, tx *sql.Tx, child *Run, queueID ...string) error {
-	var taskID, personID, status, legacyClaim, executionClass string
+	var taskID, personID, status, legacyClaim, executionClass, parentWorkKey, parentInputSummary string
 	err := tx.QueryRowContext(ctx,
-		`SELECT thread_id, person_id, status, COALESCE(resumed_by_run_id, ''), execution_class
+		`SELECT thread_id, person_id, status, COALESCE(resumed_by_run_id, ''), execution_class, COALESCE(work_key, ''), COALESCE(input_summary, '')
 		 FROM runs WHERE tenant_id = ? AND id = ?`,
 		child.TenantID, child.ResumesRunID).
-		Scan(&taskID, &personID, &status, &legacyClaim, &executionClass)
+		Scan(&taskID, &personID, &status, &legacyClaim, &executionClass, &parentWorkKey, &parentInputSummary)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("parent run %s not found", child.ResumesRunID)
 	}
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(child.WorkKey) == "" {
+		if key := UniqueTaskWorkKey(parentWorkKey); key != "" {
+			child.WorkKey = key
+		} else if key := UniqueTaskWorkKey(parentInputSummary); key != "" {
+			child.WorkKey = key
+		}
 	}
 	if executionClass != "work" {
 		return ErrResumeTargetNotResumable
@@ -264,6 +271,69 @@ func (s *Store) RunHandoff(ctx context.Context, tenantID, personID, runID string
 	return &h, nil
 }
 
+// RunFinalAssistantResponse returns the final assistant message recorded when
+// runID finalized, falling back to run.finished/run.outcome/turn.completed
+// event payloads when the channel transcript row is absent.
+func (s *Store) RunFinalAssistantResponse(ctx context.Context, tenantID, personID, runID string) (string, error) {
+	if s == nil || s.db == nil || strings.TrimSpace(personID) == "" || strings.TrimSpace(runID) == "" {
+		return "", nil
+	}
+	tenant := normalizeTenant(tenantID)
+	runID = strings.TrimSpace(runID)
+	var content string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT content FROM channel_messages
+		 WHERE id = ? AND tenant_id = ? AND person_id = ? AND role = 'assistant'`,
+		"msg_run_"+runID+"_assistant", tenant, personID).Scan(&content)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if strings.TrimSpace(content) != "" {
+		return content, nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT e.type, COALESCE(e.payload_json, '{}')
+		 FROM task_events e JOIN runs r ON r.id = e.run_id AND r.thread_id = e.thread_id
+		 WHERE r.tenant_id = ? AND r.person_id = ? AND e.run_id = ?
+		   AND e.type IN ('run.finished', 'run.outcome', 'turn.completed')
+		 ORDER BY e.cursor DESC LIMIT 5`,
+		tenant, personID, runID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var evType, raw string
+		if err := rows.Scan(&evType, &raw); err != nil {
+			return "", err
+		}
+		var payload map[string]interface{}
+		if json.Unmarshal([]byte(raw), &payload) != nil {
+			continue
+		}
+		if outcome, ok := payload["outcome"].(map[string]interface{}); ok {
+			if msg, _ := outcome["final_response"].(string); strings.TrimSpace(msg) != "" {
+				return msg, nil
+			}
+			if msg, _ := outcome["summary"].(string); strings.TrimSpace(msg) != "" {
+				content = msg
+			}
+		}
+		if msg, _ := payload["final_response"].(string); strings.TrimSpace(msg) != "" {
+			return msg, nil
+		}
+		if msg, _ := payload["message"].(string); strings.TrimSpace(msg) != "" {
+			return msg, nil
+		}
+		if content == "" {
+			if msg, _ := payload["summary"].(string); strings.TrimSpace(msg) != "" {
+				content = msg
+			}
+		}
+	}
+	return content, rows.Err()
+}
+
 // ListRunEvents mirrors ListTaskEvents scoped to exactly one run, so a
 // continuation's context can carry the parent run's own events instead of the
 // whole task history.
@@ -281,6 +351,41 @@ func (s *Store) ListRunEvents(ctx context.Context, tenantID, personID, taskID, r
 		 WHERE r.tenant_id = ? AND r.person_id = ? AND e.thread_id = ? AND e.run_id = ?
 		 ORDER BY e.cursor DESC LIMIT ?`,
 		normalizeTenant(tenantID), personID, taskID, runID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		var e Event
+		var payload string
+		var created int64
+		if err := rows.Scan(&e.Cursor, &e.ID, &e.TaskID, &e.RunID, &e.Type, &e.Visibility, &e.Channel, &payload, &created); err != nil {
+			return nil, err
+		}
+		e.Payload = json.RawMessage(payload)
+		e.CreatedAt = time.Unix(created, 0)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ListTaskEventsByType returns up to limit events of a specific type across an
+// entire task thread for the given tenant and person, newest-first.
+func (s *Store) ListTaskEventsByType(ctx context.Context, tenantID, personID, taskID, eventType string, limit int) ([]Event, error) {
+	if strings.TrimSpace(personID) == "" || strings.TrimSpace(taskID) == "" || strings.TrimSpace(eventType) == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT e.cursor, e.id, e.thread_id, COALESCE(e.run_id, ''), e.type, e.visibility, COALESCE(e.channel, ''),
+		        COALESCE(e.payload_json, '{}'), e.created_at
+		 FROM task_events e JOIN threads t ON t.id = e.thread_id
+		 WHERE t.tenant_id = ? AND t.person_id = ? AND e.thread_id = ? AND e.type = ?
+		 ORDER BY e.cursor DESC LIMIT ?`,
+		normalizeTenant(tenantID), personID, taskID, eventType, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -441,9 +441,15 @@ func (p *ApprovalPrompt) View(width int) string {
 			addRow(indent + style.Render(line))
 		}
 	}
-	footer := "↑/↓ to move · enter to confirm · esc to cancel"
+	footer := "↑/↓ to move · enter to confirm · esc to cancel · ctrl+g composer"
+	if inner < 64 {
+		footer = "↑/↓ move · enter · esc cancel · ctrl+g"
+	}
 	if p.composerFocused {
-		footer = "composer focused · ctrl+g or esc to return"
+		footer = "composer focused (y/n paused) · ctrl+g or esc to return"
+		if inner < 55 {
+			footer = "composer focused · ctrl+g/esc return"
+		}
 	}
 	footer = TruncateMiddle(footer, inner)
 	addRow("")
@@ -584,10 +590,17 @@ func TruncateMiddle(s string, max int) string {
 	if runewidth.StringWidth(s) <= max {
 		return s
 	}
-	if max == 1 {
+	ellipsisW := runewidth.StringWidth("…")
+	if ellipsisW <= 0 {
+		ellipsisW = 1
+	}
+	if max < ellipsisW {
+		return strings.Repeat(".", max)
+	}
+	if max == ellipsisW {
 		return "…"
 	}
-	keep := max - 1
+	keep := max - ellipsisW
 	leftW := keep / 2
 	rightW := keep - leftW
 	runes := []rune(s)

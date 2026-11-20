@@ -149,6 +149,51 @@ func (s *Store) GetClarifyRequest(ctx context.Context, tenantID, clarifyID strin
 	return &item, nil
 }
 
+// IsClarifyDeliveryActionable reports whether an outbound clarification prompt
+// still corresponds to an active pending question on a non-terminal run. If no
+// clarify_requests row exists (e.g. synthetic transport unit tests), it
+// defaults to true so initial delivery tests remain unaffected.
+func (s *Store) IsClarifyDeliveryActionable(ctx context.Context, tenantID, personID, clarifyID string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, fmt.Errorf("control store is unavailable")
+	}
+	tenantID = normalizeTenant(tenantID)
+	personID = strings.TrimSpace(personID)
+	clarifyID = strings.TrimSpace(clarifyID)
+	if clarifyID == "" {
+		return true, nil
+	}
+	var status, runID string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT status, COALESCE(run_id, '')
+		 FROM clarify_requests
+		 WHERE tenant_id = ? AND person_id = ? AND id = ?`,
+		tenantID, personID, clarifyID,
+	).Scan(&status, &runID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(status), "pending") {
+		return false, nil
+	}
+	if runID = strings.TrimSpace(runID); runID != "" {
+		run, err := s.GetRun(ctx, tenantID, runID)
+		if err != nil {
+			return false, err
+		}
+		if run != nil {
+			switch strings.ToLower(strings.TrimSpace(run.Status)) {
+			case "done", "failed", "cancelled", "canceled":
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 // ClarifyChoices returns the non-empty option labels stored on a clarification.
 func ClarifyChoices(optionsJSON json.RawMessage) []string {
 	if len(optionsJSON) == 0 {
@@ -210,6 +255,27 @@ func (s *Store) PendingClarifyForRun(ctx context.Context, tenantID, personID, ru
 		return nil, err
 	}
 	return &item, nil
+}
+
+// HasClarifyForRun reports whether the Run has recorded any clarification
+// request (pending, answered, or expired).
+func (s *Store) HasClarifyForRun(ctx context.Context, tenantID, personID, runID string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, fmt.Errorf("control store is unavailable")
+	}
+	personID = strings.TrimSpace(personID)
+	runID = strings.TrimSpace(runID)
+	if personID == "" || runID == "" {
+		return false, nil
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM clarify_requests WHERE tenant_id = ? AND person_id = ? AND run_id = ?`,
+		normalizeTenant(tenantID), personID, runID).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // AnswerClarifyRequest records the person's free-text reply and finalizes the

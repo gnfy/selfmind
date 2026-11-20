@@ -299,6 +299,9 @@ func (r *Registry) prepareToolArguments(name string, args map[string]interface{}
 	if err != nil {
 		return nil, toolArgumentPreparationError(fmt.Errorf("argument validation failed for %s: %w", name, err))
 	}
+	if err := validateLiteralRuntimePaths(name, prepared); err != nil {
+		return nil, toolArgumentPreparationError(err)
+	}
 	args = prepared
 	args[preparedToolInvocationArg] = &preparedToolInvocation{
 		registry: r, name: name, tool: t, middleware: middleware,

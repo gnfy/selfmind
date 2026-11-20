@@ -34,5 +34,25 @@ func BoundApprovalEvidence(intent RunIntentSnapshot) RunIntentSnapshot {
 		intent.AuthorizationEvidence[i].UserText = bound(intent.AuthorizationEvidence[i].UserText)
 		intent.AuthorizationEvidence[i].AcceptedOffer = bound(intent.AuthorizationEvidence[i].AcceptedOffer)
 	}
+	// Keep the original quotation budget independent; never hide truncation of
+	// clarification evidence or let it displace current user restrictions.
+	remaining = 16 * 1024
+	intent.ClarifyExchanges = append([]ClarifyExchange(nil), intent.ClarifyExchanges...)
+	if len(intent.ClarifyExchanges) > MaxClarifyExchanges {
+		intent.ClarifyExchanges = intent.ClarifyExchanges[len(intent.ClarifyExchanges)-MaxClarifyExchanges:]
+		intent.AuthorizationEvidenceIncomplete = true
+	}
+	for i := range intent.ClarifyExchanges {
+		x := &intent.ClarifyExchanges[i]
+		x.Question, x.Answer = bound(x.Question), bound(x.Answer)
+		x.Options = append([]string(nil), x.Options...)
+		if len(x.Options) > 16 {
+			x.Options = x.Options[:16]
+			intent.AuthorizationEvidenceIncomplete = true
+		}
+		for j := range x.Options {
+			x.Options[j] = bound(x.Options[j])
+		}
+	}
 	return intent
 }

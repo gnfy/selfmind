@@ -84,3 +84,29 @@ func TestFinishRecoveryUnlocksOnActionToolAndReopensCappedUpdatePlan(t *testing.
 		t.Fatalf("expected successful non-lifecycle tool to unlock finish_run recovery, got counts=%v", counts)
 	}
 }
+
+func TestFinishRecoveryAllowsImmediateNonDoneRetirementAfterPreconditionFailure(t *testing.T) {
+	counts := map[string]int{"finish_run": 1}
+	var correction finishCorrection
+	failed := toolExecutionResult{
+		toolName:     "finish_run",
+		errorCode:    "completion_precondition",
+		failurePhase: "preparation",
+		retryability: "after_state_change",
+		effectState:  "not_dispatched",
+	}
+	correction.observe([]toolExecutionResult{failed}, counts)
+	// Repeating status="done" without new evidence stays capped.
+	doneCall := []llm.ToolCall{{ID: "done-again", Function: "finish_run", Args: `{"status":"done","final_response":"Still done."}`}}
+	correction.unlockNonDoneRetirement(doneCall, counts)
+	if counts["finish_run"] != 1 {
+		t.Fatalf("expected done retry without new evidence to remain capped, got counts=%v", counts)
+	}
+	// Retiring with an honest non-done status unlocks the bounded attempt limit.
+	partialCall := []llm.ToolCall{{ID: "partial-retire", Function: "finish_run", Args: `{"status":"verification_partial","final_response":"Step 3 verification needs recheck."}`}}
+	correction.unlockNonDoneRetirement(partialCall, counts)
+	accepted, refused, _, _ := admitToolCalls(partialCall, DefaultTaskStrategy(), 0, counts)
+	if len(accepted) != 1 || len(refused) != 0 {
+		t.Fatalf("expected non-done retirement to be admitted, got accepted=%+v refused=%+v", accepted, refused)
+	}
+}

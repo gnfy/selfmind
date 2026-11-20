@@ -74,11 +74,13 @@ func (*humanWaitPause) ToolEffectState() string    { return "not_dispatched" }
 func (*humanWaitPause) ToolStateChanged() bool     { return false }
 func (*humanWaitPause) ToolAlternatives() []string { return nil }
 
-// A checkpointed continuation belongs to its exact origin session. Endpoint
-// metadata is routing only: the recorded account must still belong to this
-// person, and execution authority remains the inherited admission snapshot.
+// A checkpointed continuation belongs to its exact origin session while that
+// session remains attached, or adopts the answering CLI session when the
+// origin CLI session is no longer attached. Endpoint metadata is routing only:
+// the recorded account must still belong to this person, and execution
+// authority remains the inherited admission snapshot.
 func (d *Server) humanWaitContinuationRoute(ctx context.Context, identity *control.IdentityContext, source *control.Run, kind, ref, answerChannel string) (platform, userID, channel string) {
-	platform, userID, channel = identity.Platform, identity.PlatformUserID, continuationChannel(identity.Platform, fallback(answerChannel, identity.Platform), source)
+	platform, userID, channel = identity.Platform, identity.PlatformUserID, d.continuationSessionChannel(identity.PersonID, identity.Platform, fallback(answerChannel, identity.Platform), source)
 	if source == nil {
 		return
 	}
@@ -100,5 +102,9 @@ func (d *Server) humanWaitContinuationRoute(ctx context.Context, identity *contr
 		log.Warn("human continuation origin account is unavailable", "run_id", source.ID)
 		return
 	}
-	return origin.Platform, origin.PlatformUserID, source.Channel
+	resumeChannel := source.Channel
+	if origin.Platform == "cli" && identity.Platform == "cli" {
+		resumeChannel = d.continuationSessionChannel(identity.PersonID, identity.Platform, fallback(answerChannel, identity.Platform), source)
+	}
+	return origin.Platform, origin.PlatformUserID, resumeChannel
 }

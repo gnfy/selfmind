@@ -140,9 +140,9 @@ func verificationInputsChangedTx(ctx context.Context, tx *sql.Tx, runID string, 
 			if file.Path == "" || m.FinishedAt <= 0 {
 				return true, nil
 			}
-			mutations = append(mutations, verification.Mutation{Path: file.Path, FinishedAt: m.FinishedAt})
+			mutations = append(mutations, verification.Mutation{Path: file.Path, FinishedAt: m.FinishedAt, ToolCallID: m.ToolCallID})
 			if file.ResolvedPath != "" {
-				mutations = append(mutations, verification.Mutation{Path: file.ResolvedPath, FinishedAt: m.FinishedAt})
+				mutations = append(mutations, verification.Mutation{Path: file.ResolvedPath, FinishedAt: m.FinishedAt, ToolCallID: m.ToolCallID})
 			}
 		}
 	}

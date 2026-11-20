@@ -240,3 +240,32 @@ func TestGrantPrefixHandlesBenignDevNullWithoutGrantingSkillScripts(t *testing.T
 		t.Fatalf("path traversal skill script must not be grant-eligible, got %q", bad)
 	}
 }
+
+func TestGrantPrefixStripsLeadingObservationGlobalFlags(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{cmd: "kubectl -n prod get pods", want: "kubectl get"},
+		{cmd: "aws --profile cw3 codebuild batch-get-builds --ids b", want: "aws codebuild batch-get-builds --profile=cw3"},
+		{cmd: "gcloud --project track-463207 builds describe 4226f7d7", want: "gcloud builds describe"},
+		{cmd: "gh -R acme/site pr view 12", want: "gh pr view"},
+	} {
+		label, ok := prefixOf(t, tc.cmd)
+		if !ok || label != tc.want {
+			t.Fatalf("prefixOf(%q) = %q (%v), want %q", tc.cmd, label, ok, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{cmd: "git --no-pager status --short", want: "git status"},
+		{cmd: "git --no-optional-locks log --oneline -5", want: "git log"},
+	} {
+		rule, ok := approvalCommandPrefix("terminal", execArgs(tc.cmd))
+		if !ok || rule != tc.want {
+			t.Fatalf("approvalCommandPrefix(%q) = %q (%v), want %q", tc.cmd, rule, ok, tc.want)
+		}
+	}
+}

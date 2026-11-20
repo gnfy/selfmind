@@ -140,7 +140,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cursorBlinkTick()
 
 	case MsgAgentActivity:
-		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) {
+		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) || !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		if animatedModelPhase(msg.Phase) && !m.passiveDaemonEvent(msg.Event) {
@@ -473,7 +473,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case MsgStream:
-		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) {
+		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) || !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		msg.Content = textutil.CleanUTF8(msg.Content)
@@ -584,7 +584,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.localRequestInput = ""
 			m.steerCh, m.cancelFn = nil, nil
 			if response := strings.TrimSpace(textutil.CleanUTF8(msg.Response)); response != "" {
-				m.addMessage("assistant", response)
+				m.appendAssistantResponse(response)
 			}
 			if m.daemonRunActive {
 				m.runStatus = "working"
@@ -613,6 +613,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.localRequestActive = false
 		m.localRequestInput = ""
 		if !newerDaemonRun {
+			m.daemonRunActive = false
 			m.daemonRunAwaitingDone = false
 			m.daemonRunOwned = false
 			if !(msg.Err == nil && (msg.Turn == nil || replyOutcomeStatus(msg.Turn) == "waiting_user") && m.clarifyGateway && m.clarifyMode) {
@@ -704,6 +705,9 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.thinking = false
 			m.activityText = ""
 			m.toolExecuting = ""
+			if m.daemonRunOwned {
+				m.flushStaleLiveStream()
+			}
 			m.finalizeOpenToolMessages("Completion was not observed before the next run started.")
 		}
 		watchID := strings.TrimSpace(msg.WatchID)
@@ -970,7 +974,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if strings.TrimSpace(msg.ToolCallID) == "" {
 			return m, spinnerCmd
 		}
-		if isTerminalRunStatus(m.runStatus) {
+		if !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		effects := m.processState().Update(processEvent{
@@ -991,7 +995,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
-		if isTerminalRunStatus(m.runStatus) {
+		if !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		msg.Result = textutil.CleanUTF8(msg.Result)
@@ -1013,7 +1017,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.applyBackgroundPlanSnapshot(msg.Content, msg.Event)
 			return m, spinnerCmd
 		}
-		if isTerminalRunStatus(m.runStatus) {
+		if !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		m.applyPlanSnapshot(msg.Content, msg.Event)
@@ -1023,7 +1027,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
-		if isTerminalRunStatus(m.runStatus) {
+		if !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		m.stopModelWait()
@@ -1039,7 +1043,7 @@ func (m *uiModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.acceptEvent(msg.Event) || m.backgroundRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
-		if isTerminalRunStatus(m.runStatus) {
+		if !m.currentRunEvent(msg.Event) {
 			return m, spinnerCmd
 		}
 		if msg.ToolName != "" && !m.passiveDaemonEvent(msg.Event) {
@@ -1329,6 +1333,7 @@ func (m *uiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.injectMidRunGuidance(input)
 			}
 			m.detachWatchedRunForNewTurn()
+			m.flushStaleLiveStream()
 			// Echo the compact display form: a 200-line paste or an attached
 			// image shows as its token, not as the expanded payload.
 			m.addMessage("user", display)

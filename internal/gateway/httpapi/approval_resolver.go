@@ -164,7 +164,7 @@ func (d *Server) respondApprovalByToken(ctx context.Context, identity *control.I
 			if sourceRun != nil {
 				executionRoots = executionenv.CloneRootBindings(sourceRun.ExecutionRoots)
 			}
-			platform, userID, resumeChannel := identity.Platform, identity.PlatformUserID, continuationChannel(identity.Platform, fallback(channel, identity.Platform), sourceRun)
+			platform, userID, resumeChannel := identity.Platform, identity.PlatformUserID, d.continuationSessionChannel(identity.PersonID, identity.Platform, fallback(channel, identity.Platform), sourceRun)
 			if sourceRun != nil {
 				platform, userID, resumeChannel = d.humanWaitContinuationRoute(ctx, identity, sourceRun, control.LoopCheckpointWaitApproval, resolved.ID, channel)
 			}
@@ -330,17 +330,17 @@ func parseBareApprovalReply(content string) (decision, scope, shortcut string, o
 	s := strings.ToLower(strings.TrimSpace(content))
 	s = strings.Trim(s, " \t\r\n.!?。！？，,")
 	switch s {
-	case "r", "yr":
+	case "r", "yr", "仅当前运行允许", "当前运行允许", "本次运行允许", "本轮允许":
 		return "approved", "run", "", true
 	case "yp", "yh", "yw", "yt", "ya":
 		// "y" + a rule letter: approve AND persist the rule that letter names on
 		// this ask. The scope travels with the resolved option, not from here.
 		return "approved", "", strings.TrimPrefix(s, "y"), true
 	case "y", "yes", "ok", "okay", "approve", "approved", "sure",
-		"好", "好的", "可以", "同意", "批准", "行":
+		"好", "好的", "可以", "同意", "批准", "行", "允许", "仅本次允许", "本次允许", "通过":
 		return "approved", "", "", true
 	case "n", "no", "reject", "rejected", "deny", "denied", "cancel",
-		"不", "不行", "不可以", "拒绝", "取消":
+		"不", "不行", "不可以", "拒绝", "取消", "不允许":
 		return "rejected", "", "", true
 	}
 	return "", "", "", false
@@ -610,4 +610,24 @@ func continuationChannel(platform, answeredOn string, source *control.Run) strin
 		return source.Channel
 	}
 	return answeredOn
+}
+
+func isSpecificCLISessionChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "", "cli", "terminal", "tui":
+		return false
+	default:
+		return true
+	}
+}
+
+func (d *Server) continuationSessionChannel(personID, answerPlatform, answeredOn string, source *control.Run) string {
+	answeredOn = strings.TrimSpace(answeredOn)
+	if answerPlatform == "cli" && source != nil && strings.TrimSpace(source.Channel) != "" {
+		if isSpecificCLISessionChannel(answeredOn) && d != nil && !d.events().sessionAttached(personID, source.Channel) {
+			return answeredOn
+		}
+		return source.Channel
+	}
+	return continuationChannel(answerPlatform, answeredOn, source)
 }

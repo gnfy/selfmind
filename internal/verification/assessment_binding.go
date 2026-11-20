@@ -2,6 +2,7 @@ package verification
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -145,9 +146,25 @@ func narrowStepChecksToCitedSubset(selected []Check, result string, refs []strin
 		}
 	}
 	for _, c := range selected {
-		if c.ToolCallID == "" || !citedAcrossFindings[c.ToolCallID] {
+		if c.ToolCallID == "" {
 			return selected
 		}
+		if citedAcrossFindings[c.ToolCallID] {
+			continue
+		}
+		if c.Status == "succeeded" {
+			coveredByLaterCited := false
+			for _, s := range subset {
+				if s.Status == "succeeded" && sameStepAssessmentObligation(s, c, false) && c.FinishedAt > 0 && c.FinishedAt <= s.StartedAt {
+					coveredByLaterCited = true
+					break
+				}
+			}
+			if coveredByLaterCited {
+				continue
+			}
+		}
+		return selected
 	}
 	return subset
 }
@@ -289,6 +306,16 @@ func compatibleStepEvidenceRefs(selected []Check, refs []string, checks []Check,
 			}
 			continue
 		}
+		isKnownCheck := false
+		for _, c := range checks {
+			if c.Source == nil && c.ToolCallID == ref {
+				isKnownCheck = true
+				break
+			}
+		}
+		if !isKnownCheck {
+			continue
+		}
 		return false
 	}
 	if !matchedStepRef {
@@ -305,8 +332,29 @@ func compatibleStepEvidenceRefs(selected []Check, refs []string, checks []Check,
 }
 
 func isSecondaryNoteOnAssessedStep(index int, a Assessment, input []Assessment, checks []Check, current map[string]Check) bool {
-	if len(input) <= 1 || a.Version != 0 || a.StepID != "" || len(a.EvidenceRefs) > 8 {
+	if len(input) <= 1 || a.Version != 0 || len(a.EvidenceRefs) > 8 {
 		return false
+	}
+	if a.StepID != "" {
+		if a.Result != "not_met" && a.Result != "unknown" {
+			return false
+		}
+		hasMetStepPeer := false
+		for j, peer := range input {
+			if j != index && peer.StepID == a.StepID && peer.Result == "met" {
+				hasMetStepPeer = true
+				break
+			}
+		}
+		if !hasMetStepPeer || !stepHasOnlyPassingChecks(a.StepID, checks) {
+			return false
+		}
+		for _, ref := range a.EvidenceRefs {
+			if stepID := resolveRefStepID(ref, checks, current); stepID != "" && stepID != a.StepID {
+				return false
+			}
+		}
+		return true
 	}
 	if len(a.EvidenceRefs) == 0 {
 		if a.Result != "met" && a.Result != "unknown" && a.Result != "not_met" {
@@ -322,6 +370,18 @@ func isSecondaryNoteOnAssessedStep(index int, a Assessment, input []Assessment, 
 	for _, ref := range a.EvidenceRefs {
 		stepID := resolveRefStepID(ref, checks, current)
 		if stepID == "" {
+			if c, ok := current[ref]; ok && c.Status == "succeeded" {
+				coveredByEarlierPeer := false
+				for j, peer := range input {
+					if j < index && peer.Result == "met" && slices.Contains(peer.EvidenceRefs, ref) {
+						coveredByEarlierPeer = true
+						break
+					}
+				}
+				if coveredByEarlierPeer {
+					continue
+				}
+			}
 			return false
 		}
 		coveredByStepPeer := false
@@ -351,6 +411,19 @@ func resolveRefStepID(ref string, checks []Check, current map[string]Check) stri
 		}
 	}
 	return ""
+}
+
+func stepHasOnlyPassingChecks(stepID string, checks []Check) bool {
+	found := false
+	for _, c := range checks {
+		if ValidBinding(c.Binding) && c.Binding.StepID == stepID {
+			if c.Status != "succeeded" {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func peerResolvesToAnyStep(peer Assessment, checks []Check, current map[string]Check) bool {

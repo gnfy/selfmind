@@ -50,3 +50,26 @@ func triageDecisionKey(fingerprint string, scope ExecutionScope, intent RunInten
 	sum := sha256.Sum256(raw)
 	return fmt.Sprintf("triage:exact:%x", sum[:])
 }
+
+// triageIntentGrantKey binds a human-approved rule/class grant to the current
+// Run, environment snapshot/generation, and RunIntentSnapshot. While the user's
+// intent and environment remain unchanged inside the same Run, subsequent calls
+// matching the human-approved rule or class do not re-trigger semantic review
+// LLM calls; any new user steering or environment shift invalidates the key.
+func triageIntentGrantKey(grantKey string, scope ExecutionScope, intent RunIntentSnapshot, mode ApprovalMode) string {
+	if grantKey == "" || scope.RunID == "" {
+		return ""
+	}
+	raw, err := json.Marshal(struct {
+		Grant, Run, Environment string
+		Generation              int64
+		Intent                  RunIntentSnapshot
+		Mode                    ApprovalMode
+		Roots                   []string
+	}{grantKey, scope.RunID, scope.EnvironmentSnapshotID, int64(scope.EnvironmentGeneration), intent, mode, scope.AllowedRoots})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("triage:grant:%x", sum[:])
+}

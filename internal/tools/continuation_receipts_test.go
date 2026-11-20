@@ -157,4 +157,43 @@ func TestCompletedRunToolReceiptsRetainSkillViewAcrossLaterReads(t *testing.T) {
 	if !foundSkillViewBig {
 		t.Fatalf("expected skill_view receipt to be preserved when 4 large read_file outputs exhaust byte budget: %+v", bigReceipts)
 	}
+
+	// Verify that verify receipts preserve command arguments even when target and step_id are present.
+	verifyMessages := []llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "v1", Function: "verify", Args: `{"target":"preflight","step_id":"step_1","command":"python3 ai/scripts/release_preflight.py --issue RUQX-1713 --profile cw2-mfa"}`}}},
+		{Role: "tool", ToolCallID: "v1", Content: `{"status":"ok"}`},
+	}
+	verifySnapshot, _ := json.Marshal(verifyMessages)
+	if err := store.SaveLoopCheckpoint(ctx, control.LoopCheckpointRecord{
+		TenantID: identity.TenantID, PersonID: identity.PersonID, TaskID: task.ID,
+		RunID: run.ID, Outcome: "complete_turn", Snapshot: verifySnapshot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verifyReceipts := CompletedRunToolReceipts(ctx, store, identity.TenantID, identity.PersonID, run.ID)
+	if len(verifyReceipts) != 1 || !strings.Contains(verifyReceipts[0].Target, "--profile cw2-mfa") {
+		t.Fatalf("expected verify receipt Target to retain command flags, got %+v", verifyReceipts)
+	}
+}
+
+func TestClarifyChoicesRejectMalformedMapAndExtractLabeledObject(t *testing.T) {
+	tool := NewClarifyTool()
+	if _, err := checkToolArguments(tool.Schema(), map[string]interface{}{
+		"question": "Which option?",
+		"choices":  []interface{}{map[string]interface{}{"_": ""}, map[string]interface{}{"_": ""}},
+	}, true, true); err == nil {
+		t.Fatal("expected malformed placeholder map in choices to fail schema validation")
+	}
+
+	coerced, err := checkToolArguments(tool.Schema(), map[string]interface{}{
+		"question": "Which option?",
+		"choices":  []interface{}{map[string]interface{}{"label": "Option 1: Build and merge"}, "Option 2: Build only"},
+	}, true, true)
+	if err != nil {
+		t.Fatalf("expected labeled option object to coerce cleanly, got err=%v", err)
+	}
+	items, _ := coerced["choices"].([]interface{})
+	if len(items) != 2 || items[0] != "Option 1: Build and merge" || items[1] != "Option 2: Build only" {
+		t.Fatalf("unexpected coerced choices: %+v", items)
+	}
 }

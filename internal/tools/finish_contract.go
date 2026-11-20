@@ -21,18 +21,72 @@ func (t *FinishRunTool) NormalizeArguments(args map[string]interface{}) (map[str
 	if args == nil {
 		return nil, nil
 	}
-	if _, hasExplanation := args["explanation"]; !hasExplanation {
-		return args, nil
-	}
-	if _, isString := args["explanation"].(string); !isString {
+	_, hasExplanation := args["explanation"].(string)
+	normalizedAssessments, changedAssessments := normalizeEchoedAssessmentFields(args["assessments"])
+	if !hasExplanation && !changedAssessments {
 		return args, nil
 	}
 	cloned := make(map[string]interface{}, len(args))
 	for k, v := range args {
-		if k == "explanation" {
+		if k == "explanation" && hasExplanation {
 			continue
 		}
 		cloned[k] = v
 	}
+	if changedAssessments {
+		cloned["assessments"] = normalizedAssessments
+	}
 	return cloned, nil
+}
+
+func normalizeEchoedAssessmentFields(raw interface{}) ([]interface{}, bool) {
+	items, ok := raw.([]interface{})
+	if !ok || len(items) == 0 {
+		return nil, false
+	}
+	var out []interface{}
+	changed := false
+	for i, item := range items {
+		m, isMap := item.(map[string]interface{})
+		if !isMap {
+			if changed {
+				out[i] = item
+			}
+			continue
+		}
+		strip := false
+		for _, key := range []string{"target", "criterion", "plan_criterion", "cwd", "run_id"} {
+			if _, isStr := m[key].(string); isStr {
+				strip = true
+				break
+			}
+		}
+		if !strip {
+			continue
+		}
+		if !changed {
+			out = make([]interface{}, len(items))
+			copy(out, items[:i])
+			changed = true
+		}
+		clonedItem := make(map[string]interface{}, len(m))
+		for k, v := range m {
+			switch k {
+			case "target", "criterion", "plan_criterion", "cwd", "run_id":
+				if _, isStr := v.(string); isStr {
+					continue
+				}
+			}
+			clonedItem[k] = v
+		}
+		out[i] = clonedItem
+	}
+	if changed {
+		for i := range items {
+			if out[i] == nil {
+				out[i] = items[i]
+			}
+		}
+	}
+	return out, changed
 }

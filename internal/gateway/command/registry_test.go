@@ -113,7 +113,7 @@ func TestLocalCommandsNotGatewayRoutable(t *testing.T) {
 func TestKnownMatchesGatewayContract(t *testing.T) {
 	want := []string{
 		"/help", "/model", "/id", "/status", "/views", "/apply", "/queue", "/watchers", "/effects", "/diag",
-		"/report", "/events", "/approvals", "/approve", "/reject", "/mode", "/tools", "/stop",
+		"/report", "/events", "/approvals", "/approve", "/reject", "/answer", "/mode", "/tools", "/stop",
 		"/cancel", "/notify", "/new", "/choose", "/resume", "/ws",
 		"/remember", "/forget", "/search",
 	}

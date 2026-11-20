@@ -362,7 +362,13 @@ func skillViewActivationPageJSON(store *control.Store, activation *control.Skill
 			return "", fmt.Errorf("skill %q has no level-two section %q", activation.SkillName, strings.TrimSpace(section))
 		}
 	}
-	page, nextOffset, err := skillViewPage(selected, offsetBytes, limitBytes)
+	maxPageBytes := maxSkillViewPageBytes
+	if activation.DeliveryMode == kernel.SkillDeliveryModeFull && strings.TrimSpace(filePath) == "" && offsetBytes == 0 && limitBytes <= 0 {
+		if len(selected) > maxPageBytes {
+			maxPageBytes = len(selected)
+		}
+	}
+	page, nextOffset, err := skillViewPageWithMax(selected, offsetBytes, limitBytes, maxPageBytes)
 	if err != nil {
 		return "", err
 	}
@@ -377,6 +383,9 @@ func skillViewActivationPageJSON(store *control.Store, activation *control.Skill
 	if nextOffset > 0 {
 		out["next_offset_bytes"] = nextOffset
 		out["hint"] = "Continue the same page with offset_bytes=next_offset_bytes."
+	} else if activation.DeliveryMode == kernel.SkillDeliveryModeFull && strings.TrimSpace(filePath) == "" {
+		out["already_delivered_in_context"] = true
+		out["hint"] = "The full SKILL.md instruction body is already delivered in [ACTIVE SKILL]; you do not need additional skill_view calls for SKILL.md sections."
 	}
 	if strings.TrimSpace(filePath) != "" {
 		out["file"] = filepath.ToSlash(filePath)
@@ -389,15 +398,37 @@ func skillViewActivationPageJSON(store *control.Store, activation *control.Skill
 		}
 		out["linked_files"] = files
 	}
-	kernel.EmitAgentEvent(kernel.EventChannelFromContext(ContextFromArgs(args)), kernel.AgentEvent{
-		Type: "skill.viewed",
-		Payload: map[string]interface{}{
-			"activation_id": activation.ID, "name": activation.SkillName,
-			"version_hash": activation.VersionHash, "package_hash": activation.PackageHash,
-			"file_path": filepath.ToSlash(filePath), "section": strings.TrimSpace(section),
-			"view_source": "active_package_snapshot",
-		},
-	})
+	eventPayload := map[string]interface{}{
+		"activation_id": activation.ID, "name": activation.SkillName,
+		"version_hash": activation.VersionHash, "package_hash": activation.PackageHash,
+		"file_path": filepath.ToSlash(filePath), "section": strings.TrimSpace(section),
+		"view_source": "active_package_snapshot",
+	}
+	persisted := false
+	if store != nil && activation.PrimaryTaskID != "" && activation.RunID != "" {
+		if _, appendErr := store.AppendEvent(ContextFromArgs(args), control.Event{
+			TaskID:     activation.PrimaryTaskID,
+			RunID:      activation.RunID,
+			Type:       "skill.viewed",
+			Visibility: "audit",
+			Payload:    mustToolJSON(eventPayload),
+		}); appendErr == nil {
+			persisted = true
+		}
+	}
+	if ch := kernel.EventChannelFromContext(ContextFromArgs(args)); ch != nil {
+		streamPayload := make(map[string]interface{}, len(eventPayload)+1)
+		for k, v := range eventPayload {
+			streamPayload[k] = v
+		}
+		if persisted {
+			streamPayload["persisted"] = true
+		}
+		kernel.EmitAgentEvent(ch, kernel.AgentEvent{
+			Type:    "skill.viewed",
+			Payload: streamPayload,
+		})
+	}
 	data, _ := json.MarshalIndent(out, "", "  ")
 	return string(data), nil
 }
@@ -561,7 +592,7 @@ func SkillViewPageJSONForTenant(tenantID, name, filePath, section string, offset
 		return "", err
 	}
 	_ = MarkSkillViewed(tenantID, info.Name, invocation...)
-	emitSkillViewed(invocation, info, selected, filePath)
+	emitSkillViewed(invocation, info, selected, filePath, section)
 	digest := sha256.Sum256([]byte(selected))
 	out := map[string]interface{}{
 		"success":      true,
@@ -615,14 +646,21 @@ func integerToolArg(args map[string]interface{}, name string) int {
 }
 
 func skillViewPage(content string, offsetBytes, limitBytes int) (string, int, error) {
+	return skillViewPageWithMax(content, offsetBytes, limitBytes, maxSkillViewPageBytes)
+}
+
+func skillViewPageWithMax(content string, offsetBytes, limitBytes, maxPageBytes int) (string, int, error) {
+	if maxPageBytes <= 0 {
+		maxPageBytes = maxSkillViewPageBytes
+	}
 	if offsetBytes < 0 || offsetBytes > len(content) {
 		return "", 0, fmt.Errorf("offset_bytes must be between 0 and %d", len(content))
 	}
 	if offsetBytes < len(content) && !utf8.RuneStart(content[offsetBytes]) {
 		return "", 0, fmt.Errorf("offset_bytes must point to a UTF-8 character boundary")
 	}
-	if limitBytes <= 0 || limitBytes > maxSkillViewPageBytes {
-		limitBytes = maxSkillViewPageBytes
+	if limitBytes <= 0 || limitBytes > maxPageBytes {
+		limitBytes = maxPageBytes
 	}
 	remainder := content[offsetBytes:]
 	if len(remainder) <= limitBytes {
@@ -638,7 +676,7 @@ func skillViewPage(content string, offsetBytes, limitBytes int) (string, int, er
 	return remainder[:end], offsetBytes + end, nil
 }
 
-func emitSkillViewed(invocation []map[string]interface{}, info SkillInfo, content, filePath string) {
+func emitSkillViewed(invocation []map[string]interface{}, info SkillInfo, content, filePath, section string) {
 	if len(invocation) == 0 || invocation[0] == nil {
 		return
 	}
@@ -655,6 +693,7 @@ func emitSkillViewed(invocation []map[string]interface{}, info SkillInfo, conten
 			"pinned":       info.Pinned,
 			"writable":     info.Writable,
 			"file_path":    filepath.ToSlash(filePath),
+			"section":      strings.TrimSpace(section),
 			"view_source":  "skill_view",
 		},
 	})

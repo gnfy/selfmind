@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,8 +44,10 @@ func TestApprovalRecoveryInstallsExactReplayBeforeRecall(t *testing.T) {
 		}
 		return false
 	}, "approval did not park")
-	if expander.calls.Load() != 1 {
-		t.Fatalf("ordinary work expansion calls=%d", expander.calls.Load())
+	// Optional work may be canceled before its goroutine invokes the provider.
+	beforeRecovery := expander.calls.Load()
+	if beforeRecovery > 1 {
+		t.Fatalf("ordinary work made duplicate expansion calls: %d", beforeRecovery)
 	}
 	if _, err := daemon.respondApprovalByToken(ctx, owner, approval.ID, "approved", "recall", control.ApprovalDecisionInput{}); err != nil {
 		t.Fatal(err)
@@ -53,8 +56,8 @@ func TestApprovalRecoveryInstallsExactReplayBeforeRecall(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join(ws.LocalPath, "receipt.txt"))
 		return err == nil && string(data) == "approved effect" && daemon.coordinator().activeCount(owner.PersonID) == 0
 	}, "exact action did not complete")
-	if expander.calls.Load() != 1 {
-		t.Fatalf("recovery made extra semantic expansion: %d", expander.calls.Load())
+	if expander.calls.Load() != beforeRecovery {
+		t.Fatalf("recovery made extra semantic expansion: %d -> %d", beforeRecovery, expander.calls.Load())
 	}
 	events, _ := store.ListTaskEvents(ctx, approval.TaskID, 100)
 	found := false
@@ -103,12 +106,28 @@ func TestExactReplaySkipsOnlySemanticExpansion(t *testing.T) {
 			engine.sources = []RecallSource{replayRecallSource{}}
 			server := &Server{Control: store, Recall: engine}
 			selected := server.coordinator().selectedTaskRuntimeContextWithMode(ctx, task, run, nil, "cli", "cli", "approved pending action", attachContextNone, nil)
-			want := int32(1)
-			if kind == "exact" {
-				want = 0
+			events, err := store.ListTaskEvents(ctx, task.ID, 100)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if expander.calls.Load() != want {
-				t.Fatalf("semantic calls=%d want=%d; exact recovery must not buy another expansion", expander.calls.Load(), want)
+			status := ""
+			for _, event := range events {
+				if event.RunID == run.ID && event.Type == "context.recall" {
+					var result struct {
+						Status string `json:"expansion_status"`
+					}
+					if err := json.Unmarshal(event.Payload, &result); err != nil {
+						t.Fatal(err)
+					}
+					status = result.Status
+				}
+			}
+			if kind == "exact" {
+				if expander.calls.Load() != 0 || status != "skipped_exact_replay" {
+					t.Fatalf("exact recovery made expansion: calls=%d status=%s", expander.calls.Load(), status)
+				}
+			} else if status != "expanded" && status != "not_ready" {
+				t.Fatalf("ordinary recall incorrectly skipped expansion: %s", status)
 			}
 			if len(selected.RecallSlices) != 1 {
 				t.Fatalf("lexical recall was lost: %+v", selected.RecallSlices)

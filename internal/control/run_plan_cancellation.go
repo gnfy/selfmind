@@ -56,9 +56,38 @@ func retainOmittedOpenSteps(steps []RunPlanStep, previous *RunPlan) ([]RunPlanSt
 	if previous == nil {
 		return steps, nil
 	}
+	prevByID := make(map[string]RunPlanStep, len(previous.Steps))
+	for _, old := range previous.Steps {
+		prevByID[old.StepID] = old
+	}
 	seen := map[string]bool{}
+	allExisting := len(steps) > 0 && len(steps) < len(previous.Steps)
 	for _, step := range steps {
 		seen[step.StepID] = true
+		if _, ok := prevByID[step.StepID]; !ok {
+			allExisting = false
+		}
+	}
+	if allExisting {
+		var preservedLeadingCompleted []RunPlanStep
+		for _, old := range previous.Steps {
+			if seen[old.StepID] {
+				break
+			}
+			if old.Status == "completed" {
+				preservedLeadingCompleted = append(preservedLeadingCompleted, old)
+				seen[old.StepID] = true
+			}
+		}
+		if len(preservedLeadingCompleted) > 0 {
+			merged := make([]RunPlanStep, 0, len(preservedLeadingCompleted)+len(steps))
+			merged = append(merged, preservedLeadingCompleted...)
+			merged = append(merged, steps...)
+			for i := range merged {
+				merged[i].Sequence = i + 1
+			}
+			steps = merged
+		}
 	}
 	var retained []RunPlanStep
 	for _, old := range previous.Steps {

@@ -301,6 +301,13 @@ func clientOnly(program string, args []string) bool {
 func helmReadsState(args []string) bool    { return !clientOnly("helm", args) }
 func kubectlReadsState(args []string) bool { return !clientOnly("kubectl", args) }
 func argocdReadsState(args []string) bool  { return !clientOnly("argocd", args) }
+func goReadsState(args []string) bool {
+	rest, ok := observationCommandArgs("go", args)
+	if !ok || len(rest) == 0 {
+		return false
+	}
+	return rest[0] == "list"
+}
 
 // yqReadsFile: yq reads a file through an operand after its expression, or
 // through --from-file; otherwise it transforms its standard input.

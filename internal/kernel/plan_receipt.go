@@ -21,12 +21,22 @@ func unresolvedPlanStepsFromResult(call llm.ToolCall, result toolExecutionResult
 // The same accepted receipt advances the completion view and execution cursor.
 // A raw request, failed call or historical/transfer selection advances neither.
 func acceptRunPlanReceipt(ctx context.Context, call llm.ToolCall, result toolExecutionResult) ([]string, bool) {
+	unresolved, _, ok := acceptRunPlanReceiptWithPending(ctx, call, result)
+	return unresolved, ok
+}
+
+func acceptRunPlanReceiptWithPending(ctx context.Context, call llm.ToolCall, result toolExecutionResult) ([]string, int, bool) {
+	unresolved, pendingCount, _, ok := acceptRunPlanReceiptDetailed(ctx, call, result)
+	return unresolved, pendingCount, ok
+}
+
+func acceptRunPlanReceiptDetailed(ctx context.Context, call llm.ToolCall, result toolExecutionResult) ([]string, int, bool, bool) {
 	if ctx != nil && !result.success {
-		return nil, false
+		return nil, 0, false, false
 	}
 	name := strings.TrimSpace(call.Function)
 	if name != "update_plan" && name != "work_select" {
-		return nil, false
+		return nil, 0, false, false
 	}
 	var accepted struct {
 		ExecutionRunID string `json:"execution_run_id"`
@@ -35,24 +45,25 @@ func acceptRunPlanReceipt(ctx context.Context, call llm.ToolCall, result toolExe
 		CommitMode     string `json:"commit_mode"`
 		Action         string `json:"action"`
 		Plan           []struct {
-			StepID string `json:"step_id"`
-			Step   string `json:"step"`
-			Status string `json:"status"`
+			StepID               string `json:"step_id"`
+			Step                 string `json:"step"`
+			Status               string `json:"status"`
+			VerificationRequired bool   `json:"verification_required"`
 		} `json:"plan"`
 	}
 	if err := json.Unmarshal([]byte(result.rawResult), &accepted); err != nil || accepted.Plan == nil {
-		return nil, false
+		return nil, 0, false, false
 	}
 	if name == "work_select" && (accepted.Status != "committed" || accepted.CommitMode != "direct" || accepted.Action != "resume") {
-		return nil, false
+		return nil, 0, false, false
 	}
 	if ctx != nil && name == "work_select" {
 		if scope, ok := ToolInvocationScopeFromContext(ctx); ok && scope.RunID != "" && accepted.ExecutionRunID != "" && accepted.ExecutionRunID != scope.RunID {
-			return nil, false
+			return nil, 0, false, false
 		}
 	}
 	if current, _ := CurrentRunExecutionPlan(ctx); accepted.Version > 0 && accepted.Version < current {
-		return nil, false
+		return nil, 0, false, false
 	}
 	currentStep := ""
 	for _, step := range accepted.Plan {
@@ -65,9 +76,17 @@ func acceptRunPlanReceipt(ctx context.Context, call llm.ToolCall, result toolExe
 		UpdateRunExecutionPlan(ctx, accepted.Version, currentStep)
 	}
 	unresolved := make([]string, 0, len(accepted.Plan))
+	pendingCount := 0
+	inProgressVerificationRequired := false
 	for _, step := range accepted.Plan {
-		if status := strings.TrimSpace(step.Status); status == "completed" || status == "cancelled" {
+		status := strings.TrimSpace(step.Status)
+		if status == "completed" || status == "cancelled" {
 			continue
+		}
+		if status != "in_progress" {
+			pendingCount++
+		} else if step.VerificationRequired {
+			inProgressVerificationRequired = true
 		}
 		name := strings.TrimSpace(step.Step)
 		if name == "" {
@@ -75,5 +94,42 @@ func acceptRunPlanReceipt(ctx context.Context, call llm.ToolCall, result toolExe
 		}
 		unresolved = append(unresolved, name)
 	}
-	return unresolved, true
+	return unresolved, pendingCount, inProgressVerificationRequired, true
+}
+
+func autoCloseTailInProgressPlanStep(ctx context.Context, eventCh chan string, verificationRequired bool) bool {
+	if verificationRequired {
+		return false
+	}
+	completer := tailPlanStepCompleterFromContext(ctx)
+	if completer == nil {
+		return true
+	}
+	version, stepID := CurrentRunExecutionPlan(ctx)
+	stepID = strings.TrimSpace(stepID)
+	if version <= 0 || stepID == "" {
+		return false
+	}
+	rawReceipt, err := completer(ctx, stepID)
+	if err != nil {
+		return false
+	}
+	var receiptMeta struct {
+		AcceptanceReview []string `json:"acceptance_review"`
+	}
+	if err := json.Unmarshal([]byte(rawReceipt), &receiptMeta); err != nil || len(receiptMeta.AcceptanceReview) > 0 {
+		return false
+	}
+	unresolved, pendingCount, _, ok := acceptRunPlanReceiptDetailed(
+		ctx,
+		llm.ToolCall{Function: "update_plan"},
+		toolExecutionResult{success: true, rawResult: rawReceipt},
+	)
+	if !ok || len(unresolved) > 0 || pendingCount > 0 {
+		return false
+	}
+	emitStructuredToolEvent(eventCh, "update_plan", map[string]interface{}{
+		"explanation": "Completed final in-progress step.",
+	}, rawReceipt, nil)
+	return true
 }

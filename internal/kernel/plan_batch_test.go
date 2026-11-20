@@ -186,3 +186,70 @@ func TestPlanBatchSecondFinalSnapshotCanStillFinish(t *testing.T) {
 		t.Fatalf("accepted final snapshot blocked finish: %+v", results)
 	}
 }
+
+func TestPlanBatchAcceptsWorkSelectOrPendingWorkUnitActivationBoundary(t *testing.T) {
+	priorPending := `{"plan":[{"step_id":"step-1","work_unit_id":"unit-1","step":"Phase 1","status":"completed"},{"step_id":"step-2","work_unit_id":"unit-2","step":"Phase 2","success_criteria":"Phase 2 passes","verification_required":true,"status":"pending"}],"work_units":[{"id":"unit-1","sequence":1,"goal":"Phase 1","plan_status":"completed"},{"id":"unit-2","sequence":2,"goal":"Phase 2","plan_status":"pending"}]}`
+	afterActive := `{"plan":[{"step_id":"step-1","work_unit_id":"unit-1","step":"Phase 1","status":"completed"},{"step_id":"step-2","work_unit_id":"unit-2","step":"Phase 2","success_criteria":"Phase 2 passes","verification_required":true,"status":"in_progress"}],"work_units":[{"id":"unit-1","sequence":1,"goal":"Phase 1","plan_status":"completed"},{"id":"unit-2","sequence":2,"goal":"Phase 2","plan_status":"in_progress"}]}`
+	for _, toolName := range []string{"work_select", "update_plan"} {
+		t.Run(toolName, func(t *testing.T) {
+			accounted := false
+			backend := &planBatchBackend{receipt: afterActive, accounted: &accounted}
+			agent := NewAgent(memory.NewMemoryManager(nil), backend, &boundaryProvider{}, "test", 4, 1, nil)
+			ctx := withToolActivationState(context.Background())
+			calls := []llm.ToolCall{{ID: "plan", Function: "update_plan", Args: `{"plan":[]}`}, {ID: "read", Function: "read_file", Args: `{"path":"a.txt"}`}}
+			messages := []llm.Message{{Role: "tool", Name: toolName, Content: priorPending}}
+			results := agent.executePlanAwareToolCalls(ctx, "person", nil, calls, messages, func(c []llm.ToolCall, r []toolExecutionResult) {
+				if c[0].Function == "update_plan" && r[0].success {
+					accounted = true
+				}
+			})
+			if len(results) != 2 || !results[1].success || backend.actions != 1 {
+				t.Fatalf("pending-to-in_progress boundary from %s held sibling: actions=%d results=%+v", toolName, backend.actions, results)
+			}
+		})
+	}
+}
+
+func TestPlanBatchAllowsSiblingReadWhenFinalStepCompletesWorkUnit(t *testing.T) {
+	before := batchPlanReceipt("unit-a", "original", "Inspect sources", "Sources agree")
+	completed := `{"plan":[{"step_id":"step-a","work_unit_id":"unit-a","step":"Inspect sources","success_criteria":"Sources agree","verification_required":true,"status":"completed"}],"work_units":[{"id":"unit-a","sequence":1,"goal":"original","plan_status":"completed"}]}`
+	accounted := false
+	backend := &planBatchBackend{receipt: completed, accounted: &accounted}
+	agent := NewAgent(memory.NewMemoryManager(nil), backend, &boundaryProvider{}, "test", 4, 1, nil)
+	ctx := withToolActivationState(context.Background())
+	calls := []llm.ToolCall{{ID: "plan", Function: "update_plan", Args: `{"plan":[]}`}, {ID: "read", Function: "read_file", Args: `{"path":"a.txt"}`}}
+	messages := []llm.Message{{Role: "tool", Name: "update_plan", Content: before}}
+	results := agent.executePlanAwareToolCalls(ctx, "person", nil, calls, messages, func(c []llm.ToolCall, r []toolExecutionResult) {
+		if c[0].Function == "update_plan" && r[0].success {
+			accounted = true
+		}
+	})
+	if len(results) != 2 || !results[1].success || backend.actions != 1 {
+		t.Fatalf("completing the final step held sibling read: actions=%d results=%+v", backend.actions, results)
+	}
+}
+
+func TestPlanBatchUsesSelectedPlanBoundaryOnContinuationTurnZero(t *testing.T) {
+	after := `{"plan":[{"step_id":"step-a","work_unit_id":"unit-a","work_unit":true,"step":"Inspect sources","success_criteria":"Sources agree","verification_required":true,"status":"completed"},{"step_id":"step-b","step":"Merge approved PR","success_criteria":"PR merged","verification_required":true,"status":"in_progress"}],"work_units":[{"id":"unit-a","sequence":1,"goal":"Inspect sources","plan_status":"in_progress"}]}`
+	accounted := false
+	backend := &planBatchBackend{receipt: after, accounted: &accounted}
+	agent := NewAgent(memory.NewMemoryManager(nil), backend, &boundaryProvider{}, "test", 4, 1, nil)
+	ctx := withToolActivationState(context.Background())
+	ctx = WithTaskRuntimeContext(ctx, TaskRuntimeContext{
+		TaskID:      "task-1",
+		PlanVersion: 1,
+		Plan: []PlanItem{
+			{StepID: "step-a", WorkUnitID: "unit-a", WorkUnit: true, Step: "Inspect sources", SuccessCriteria: "Sources agree", VerificationRequired: true, Status: "in_progress"},
+			{StepID: "step-b", Step: "Merge approved PR", SuccessCriteria: "PR merged", VerificationRequired: true, Status: "pending"},
+		},
+	})
+	calls := []llm.ToolCall{{ID: "plan", Function: "update_plan", Args: `{"mode":"patch","plan":[]}`}, {ID: "read", Function: "read_file", Args: `{"path":"a.txt"}`}}
+	results := agent.executePlanAwareToolCalls(ctx, "person", nil, calls, nil, func(c []llm.ToolCall, r []toolExecutionResult) {
+		if c[0].Function == "update_plan" && r[0].success {
+			accounted = true
+		}
+	})
+	if len(results) != 2 || !results[1].success || backend.actions != 1 {
+		t.Fatalf("continuation turn-0 inherited plan held sibling call: actions=%d results=%+v", backend.actions, results)
+	}
+}

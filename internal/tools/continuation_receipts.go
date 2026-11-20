@@ -61,6 +61,9 @@ func CompletedRunToolReceipts(ctx context.Context, store *control.Store, tenantI
 		if seen[key] {
 			continue
 		}
+		if name == "skill_view" && skillViewCount >= 2 {
+			continue
+		}
 		seen[key] = true
 		content := receiptContent(name, message.Content)
 		content = strings.Join(strings.Fields(RedactSensitive(content)), " ")
@@ -73,7 +76,7 @@ func CompletedRunToolReceipts(ctx context.Context, store *control.Store, tenantI
 		}
 		excerpt := textutil.TruncateBytes(content, limit)
 		receipts = append(receipts, kernel.PriorToolReceipt{
-			Tool: name, Target: textutil.TruncateBytes(RedactSensitive(target), 120),
+			Tool: name, Target: textutil.TruncateBytes(RedactSensitive(target), 200),
 			Excerpt: excerpt, Truncated: len(excerpt) < len(content),
 		})
 		if name == "skill_view" {
@@ -127,7 +130,7 @@ func CompletedRunToolReceipts(ctx context.Context, store *control.Store, tenantI
 			excerpt := textutil.TruncateBytes(content, limit)
 			remaining = budget - len(excerpt)
 			receipts[replaceIdx] = kernel.PriorToolReceipt{
-				Tool: name, Target: textutil.TruncateBytes(RedactSensitive(target), 120),
+				Tool: name, Target: textutil.TruncateBytes(RedactSensitive(target), 200),
 				Excerpt: excerpt, Truncated: len(excerpt) < len(content),
 			}
 			skillViewCount++
@@ -151,14 +154,14 @@ func receiptTarget(name, raw string) string {
 		return ""
 	}
 	parts := []string{}
-	for _, key := range []string{"path", "file", "name", "section"} {
+	for _, key := range []string{"path", "file", "name", "section", "target", "step_id"} {
 		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
 			parts = append(parts, strings.TrimSpace(value))
 		}
 	}
-	if len(parts) == 0 && name == "terminal" {
-		if command, ok := args["command"].(string); ok {
-			parts = append(parts, command)
+	if name == "terminal" || name == "verify" {
+		if command, ok := args["command"].(string); ok && strings.TrimSpace(command) != "" {
+			parts = append(parts, strings.TrimSpace(command))
 		}
 	}
 	return strings.Join(parts, " ")

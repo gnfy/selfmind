@@ -15,6 +15,30 @@ func boundedHistoryMessagesForContext(ctx context.Context, blobs [][]byte) []llm
 	for _, id := range runtime.SpineLineageRunIDs {
 		lineage[id] = true
 	}
+	superseded := make(map[string]SupersededSpineRun, len(runtime.SupersededSpineRuns))
+	for oldRunID, repl := range runtime.SupersededSpineRuns {
+		if oldRunID != "" && repl.LatestRunID != "" && oldRunID != repl.LatestRunID {
+			superseded[oldRunID] = repl
+		}
+	}
+	for _, hint := range runtime.WorkContinuityHints {
+		if hint.RunID == "" || len(hint.LineageRunIDs) < 2 {
+			continue
+		}
+		chainRoot := hint.LineageRunIDs[len(hint.LineageRunIDs)-1]
+		for _, ancestorID := range hint.LineageRunIDs[1:] {
+			if ancestorID == "" || ancestorID == hint.RunID {
+				continue
+			}
+			if _, exists := superseded[ancestorID]; !exists {
+				superseded[ancestorID] = SupersededSpineRun{
+					LatestRunID:  hint.RunID,
+					LatestStatus: hint.RunStatus,
+					ChainID:      chainRoot,
+				}
+			}
+		}
+	}
 	seen := make(map[string]int)
 	selected := make([][]byte, 0, composerSpineTailEntries)
 	for _, blob := range blobs { // latest first: the last result represents its chain
@@ -22,6 +46,18 @@ func boundedHistoryMessagesForContext(ctx context.Context, blobs [][]byte) []llm
 		if !ok {
 			selected = append(selected, blob)
 			continue
+		}
+		if !lineage[entry.RunID] {
+			if repl, ok := superseded[entry.RunID]; ok {
+				if (entry.ChainID == "" || entry.ChainID == entry.RunID) && repl.ChainID != "" {
+					entry.ChainID = repl.ChainID
+				}
+				entry.RunID = repl.LatestRunID
+				if repl.LatestStatus != "" {
+					entry.Outcome = repl.LatestStatus
+				}
+				blob, _ = json.Marshal(entry)
+			}
 		}
 		chain := entry.ChainID
 		if lineage[entry.RunID] {

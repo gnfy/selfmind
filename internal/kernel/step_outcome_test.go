@@ -34,3 +34,19 @@ func TestResolveTurnCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestSpineOutcomeLabelPreservesWaitingAndBlockedFinishStatuses(t *testing.T) {
+	completed := resolveTurnCompletion(completionSignals{FinishStatus: "waiting_user"})
+	if got := completed.spineOutcomeLabel("waiting_user"); got != "waiting_user" {
+		t.Fatalf("spineOutcomeLabel(waiting_user) = %q, want waiting_user", got)
+	}
+	if got := completed.spineOutcomeLabel("waiting_external"); got != "waiting_external" {
+		t.Fatalf("spineOutcomeLabel(waiting_external) = %q, want waiting_external", got)
+	}
+	if got := completed.spineOutcomeLabel("blocked"); got != "blocked" {
+		t.Fatalf("spineOutcomeLabel(blocked) = %q, want blocked", got)
+	}
+	if got := completed.spineOutcomeLabel("done"); got != "completed" {
+		t.Fatalf("spineOutcomeLabel(done) = %q, want completed", got)
+	}
+}

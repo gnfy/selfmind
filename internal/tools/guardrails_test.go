@@ -106,6 +106,7 @@ func TestToolGuardrailsAllowFiniteDistinctExternalObservations(t *testing.T) {
 	for _, command := range []string{
 		`for pr in 123 124 125; do gh pr view "$pr" --json mergeable; sleep 1; done`,
 		`for tag in 1564 1565 1568; do aws ecr describe-images --repository-name new-pps --image-ids imageTag=$tag --region ap-southeast-1 --output json; done`,
+		`for repo in goreleaser-pro nfpm goreleaser-pro-internal; do echo "=== $repo ==="; gh api "repos/goreleaser/$repo/tags?per_page=10" --jq '.[].name' 2>/dev/null | tr '\n' ' '; echo ""; done`,
 	} {
 		called := false
 		exec := NewToolGuardrails().Middleware(func(map[string]interface{}) (string, error) {
@@ -347,6 +348,7 @@ func TestToolGuardrailsDistinguishDerivedQueriesFromRepeatedTargets(t *testing.T
 		{"collapsed values", `for spec in api:v1 api:v2; do repo=${spec%%:*}; gh api "repos/org/$repo/commits"; done`, false},
 		{"duplicate items", `for repo in api api; do gh api "repos/org/$repo/commits"; done`, false},
 		{"varying header only", `for spec in 1 2; do attempt=$spec; gh api repos/org/api/commits -H "X-Attempt: $attempt"; done`, false},
+		{"varying target with iterator in jq label", `for p in 72 73 76; do gh api repos/org/api/pulls/$p --jq '"#'"$p"' title=" + .title'; done`, true},
 		{"attached varying display only", `for spec in 1 2; do display=$spec; aws codebuild batch-get-builds --ids fixed --query="$display"; done`, false},
 		{"varying timeout only", `for delay in 1 2; do aws codebuild batch-get-builds --ids fixed --cli-connect-timeout "$delay"; done`, false},
 		{"varying cache only", `for cache in 1s 2s; do gh api repos/org/fixed/commits --cache="$cache"; done`, false},
@@ -483,6 +485,13 @@ func TestToolGuardrailsDoNotTreatLocalShellLoopAsExternalWait(t *testing.T) {
 	}
 }
 
+func TestDeterministicObservationExecAllowsBoundedLoopWithIfGuard(t *testing.T) {
+	cmd := `for repo in repo-a repo-b; do p=/Users/test/work/$repo; if [ -d "$p/.git" ]; then echo "=== $repo ==="; git -C "$p" status -sb; fi; done`
+	if !deterministicObservationExec("terminal", map[string]interface{}{"command": cmd}) {
+		t.Fatalf("expected bounded read-only git status loop with if [ -d ... ] guard to be proven as observation")
+	}
+}
+
 func TestBuiltinEffectPossibleIgnoresFallbackHostSandboxAndReadOnlyObservations(t *testing.T) {
 	if builtinEffectPossible(toolExecutionPolicy{}, map[string]interface{}{
 		"_tool_name":              "terminal",
@@ -524,6 +533,9 @@ func TestToolGuardrailsAllowBoundedFanoutWithCommandSubstitutionAndGuards(t *tes
 		`for repo in api web; do for sh in $(gh api "repos/org/$repo/commits" --jq '.[].sha'); do gh api "repos/org/$repo/commits/$sh/pulls"; done; done`,
 		`set -e; CTX="arn:aws:eks:ap-southeast-1:111122223333:cluster/prod"; NS="platform"; for svc in svc-a svc-b svc-c; do kubectl --context "$CTX" -n "$NS" get deploy "$svc"; done`,
 		`ORG="acme"; for item in "repo-a:v1" "repo-b:v2"; do name="${item%%:*}"; tag="${item#*:}"; gh release view "$tag" --repo "$ORG/$name"; done`,
+		`for h in sealapps.com sealapps.net www.sealapps.com; do echo "== $h NS: $(dig +short NS $h | tr '\n' ' ')"; done`,
+		`for n in biswebsit.sealapps.com biswebdev.sealapps.com sealapps.com www.sealapps.com bisweb.sealapps.com; do printf '%-28s A=%s CNAME=%s\n' "$n" "$(dig +short A $n | tr '\n' ',')" "$(dig +short CNAME $n)"; done`,
+		`for pr in 3476 3478; do echo -n "#$pr "; gh api "repos/channelwill/cw3-gitops/commits/$(gh api repos/channelwill/cw3-gitops/pulls/$pr --jq .head.sha)/check-runs" --jq '.check_runs | length' 2>&1; done`,
 	} {
 		called := false
 		exec := NewToolGuardrails().Middleware(func(args map[string]interface{}) (string, error) {

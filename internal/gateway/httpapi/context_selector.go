@@ -85,6 +85,7 @@ func (c *RunCoordinator) selectedTaskRuntimeContextWithMode(ctx context.Context,
 			selected.SpineLineageRunIDs = lineage
 			selected.SpineChainID = lineage[len(lineage)-1]
 		}
+		selected.SupersededSpineRuns = c.supersededSpineRuns(ctx, task.TenantID, task.PersonID, run.ID, selected.SpineLineageRunIDs)
 		selected.ExternalEffects = c.externalEffectContext(ctx, task.TenantID, task.PersonID, run.ID)
 		fingerprint := buildinfo.Current().Fingerprint
 		if c.srv.RuntimeStatusFunc != nil {
@@ -149,6 +150,20 @@ func (c *RunCoordinator) selectedTaskRuntimeContextWithMode(ctx context.Context,
 					Status: watch.Status, OperationStatus: watch.OperationStatus, VerificationStatus: watch.VerificationStatus,
 					Output: textutil.Truncate(watch.LastOutput, 240), ObservedAt: watch.UpdatedAt,
 				})
+			}
+		}
+	}
+	if len(selected.PriorToolReceipts) == 0 && (requestedMode == attachContextFull || (requestedMode == attachContextNone && run != nil)) {
+		var hotRunID string
+		selected.PriorToolReceipts, hotRunID = c.hotCompletedRunToolReceipts(ctx, task, run, parent, selected.Channel, requestedMode)
+		if hotRunID != "" && run != nil && uniqueTaskWorkKey(run.InputSummary) != "" {
+			if handoff, _ := c.srv.Control.RunHandoff(ctx, task.TenantID, task.PersonID, hotRunID); handoff != nil {
+				if selected.Summary == "" {
+					selected.Summary = handoff.Summary
+				}
+				if len(selected.NextSteps) == 0 {
+					selected.NextSteps = append([]string{}, handoff.NextSteps...)
+				}
 			}
 		}
 	}
@@ -318,6 +333,7 @@ func (c *RunCoordinator) workContinuityHints(ctx context.Context, identity *cont
 	if err != nil {
 		return nil
 	}
+	currentWorkKey := uniqueTaskWorkKey(current.InputSummary)
 	hints := make([]kernel.WorkContinuityHint, 0, min(limit, len(items)))
 	for _, item := range items {
 		if item.RunID == current.ID {
@@ -327,10 +343,16 @@ func (c *RunCoordinator) workContinuityHints(ctx context.Context, identity *cont
 		if err != nil || run == nil || run.PersonID != identity.PersonID {
 			continue
 		}
+		if currentWorkKey != "" {
+			if candidateKey := c.srv.Control.RunWorkKey(ctx, identity.TenantID, run.ID); candidateKey != "" && !strings.EqualFold(currentWorkKey, candidateKey) {
+				continue
+			}
+		}
 		card, ok := c.srv.continuityCandidateForRun(ctx, identity, *run, c.activeForRun(identity.PersonID, run.ID), 0, []string{"attention_hint"})
 		if !ok {
 			continue
 		}
+		lineage, _ := c.srv.Control.ResumeChainRunIDs(ctx, identity.TenantID, card.RunID)
 		hints = append(hints, kernel.WorkContinuityHint{
 			RunID: card.RunID, TaskID: card.TaskID, Title: card.Title, RunStatus: card.RunStatus,
 			Channel: card.Channel, Workspace: card.Workspace, InputSummary: card.InputSummary,
@@ -339,12 +361,57 @@ func (c *RunCoordinator) workContinuityHints(ctx context.Context, identity *cont
 			PendingChoices: append([]string(nil), card.PendingChoices...),
 			NextSteps:      append([]string(nil), card.NextSteps...),
 			ChangedFiles:   append([]string(nil), card.ChangedFiles...), Risks: append([]string(nil), card.Risks...),
+			LineageRunIDs: lineage,
 		})
 		if len(hints) == limit {
 			break
 		}
 	}
 	return hints
+}
+
+func (c *RunCoordinator) supersededSpineRuns(ctx context.Context, tenantID, personID, currentRunID string, currentLineage []string) map[string]kernel.SupersededSpineRun {
+	if c == nil || c.srv == nil || c.srv.Control == nil || strings.TrimSpace(personID) == "" {
+		return nil
+	}
+	recent, err := c.srv.Control.ListRecentRunsForPerson(ctx, tenantID, personID, 12)
+	if err != nil || len(recent) == 0 {
+		return nil
+	}
+	skip := make(map[string]bool, len(currentLineage)+1)
+	if currentRunID != "" {
+		skip[currentRunID] = true
+	}
+	for _, id := range currentLineage {
+		skip[id] = true
+	}
+	var out map[string]kernel.SupersededSpineRun
+	for _, candidate := range recent {
+		if candidate.RunID == "" || skip[candidate.RunID] {
+			continue
+		}
+		chain, err := c.srv.Control.ResumeChainRunIDs(ctx, tenantID, candidate.RunID)
+		if err != nil || len(chain) < 2 {
+			continue
+		}
+		chainRoot := chain[len(chain)-1]
+		for _, ancestorID := range chain[1:] {
+			if ancestorID == "" || ancestorID == candidate.RunID || skip[ancestorID] {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]kernel.SupersededSpineRun)
+			}
+			if _, exists := out[ancestorID]; !exists {
+				out[ancestorID] = kernel.SupersededSpineRun{
+					LatestRunID:  candidate.RunID,
+					LatestStatus: strings.TrimSpace(candidate.Status),
+					ChainID:      chainRoot,
+				}
+			}
+		}
+	}
+	return out
 }
 
 // appendContextScopeEvent records, per selector call, which context depth the
@@ -443,6 +510,111 @@ func toContextLine(value interface{}) string {
 		}
 		return string(data)
 	}
+}
+
+func (c *RunCoordinator) hotCompletedRunToolReceipts(ctx context.Context, task *control.Task, run, parent *control.Run, channel string, requestedMode attachContextMode) ([]kernel.PriorToolReceipt, string) {
+	if c == nil || c.srv == nil || c.srv.Control == nil || task == nil {
+		return nil, ""
+	}
+	if parent != nil {
+		if resumesID := strings.TrimSpace(parent.ResumesRunID); resumesID != "" {
+			return tools.CompletedRunToolReceipts(ctx, c.srv.Control, task.TenantID, task.PersonID, resumesID), resumesID
+		}
+		return nil, ""
+	}
+	currentWorkKey := ""
+	if run != nil {
+		currentWorkKey = uniqueTaskWorkKey(run.InputSummary)
+	}
+	if requestedMode == attachContextFull {
+		runs, err := c.srv.Control.ListTaskRuns(ctx, task.TenantID, task.ID, 6)
+		if err == nil && len(runs) > 0 {
+			var latestDone *control.Run
+			for i := range runs {
+				candidate := &runs[i]
+				if run != nil && candidate.ID == run.ID {
+					continue
+				}
+				switch strings.TrimSpace(candidate.Status) {
+				case "waiting_user", "interrupted", "running", "waiting_approval", "waiting_clarification", "queued":
+					// An unresolved run without an exact parent means continuation was
+					// ambiguous or declined; never guess a completed run behind it.
+					return nil, ""
+				case "done":
+					if latestDone == nil && candidate.PersonID == task.PersonID {
+						latestDone = candidate
+					}
+				}
+			}
+			if latestDone != nil {
+				candidateWorkKey := c.srv.Control.RunWorkKey(ctx, task.TenantID, latestDone.ID)
+				if currentWorkKey != "" && candidateWorkKey != "" && !strings.EqualFold(currentWorkKey, candidateWorkKey) {
+					return nil, ""
+				}
+				maxAge := 15 * time.Minute
+				if currentWorkKey != "" && strings.EqualFold(currentWorkKey, candidateWorkKey) {
+					maxAge = 12 * time.Hour
+				}
+				refTime := latestDone.StartedAt
+				if latestDone.FinishedAt != nil && !latestDone.FinishedAt.IsZero() {
+					refTime = *latestDone.FinishedAt
+				}
+				if !refTime.IsZero() && time.Since(refTime) > maxAge {
+					return nil, ""
+				}
+				return tools.CompletedRunToolReceipts(ctx, c.srv.Control, task.TenantID, task.PersonID, latestDone.ID), latestDone.ID
+			}
+		}
+	}
+	if run == nil || strings.TrimSpace(channel) == "" {
+		return nil, ""
+	}
+	recent, err := c.srv.Control.ListRecentRunsForPerson(ctx, task.TenantID, task.PersonID, 8)
+	if err != nil || len(recent) == 0 {
+		return nil, ""
+	}
+	var latestChannelDone *control.RunDigest
+	for i := range recent {
+		candidate := &recent[i]
+		if candidate.RunID == run.ID || !strings.EqualFold(strings.TrimSpace(candidate.Channel), strings.TrimSpace(channel)) {
+			continue
+		}
+		candidateWorkKey := c.srv.Control.RunWorkKey(ctx, task.TenantID, candidate.RunID)
+		if currentWorkKey != "" && candidateWorkKey != "" && !strings.EqualFold(currentWorkKey, candidateWorkKey) {
+			continue
+		}
+		if currentWorkKey != "" && strings.EqualFold(currentWorkKey, candidateWorkKey) && strings.TrimSpace(candidate.Status) == "done" {
+			latestChannelDone = candidate
+			break
+		}
+		switch strings.TrimSpace(candidate.Status) {
+		case "waiting_user", "interrupted", "running", "waiting_approval", "waiting_clarification", "queued":
+			return nil, ""
+		case "done":
+			if latestChannelDone == nil {
+				latestChannelDone = candidate
+			}
+		}
+	}
+	if latestChannelDone == nil {
+		return nil, ""
+	}
+	candidateWorkKey := c.srv.Control.RunWorkKey(ctx, task.TenantID, latestChannelDone.RunID)
+	if currentWorkKey != "" && candidateWorkKey != "" && !strings.EqualFold(currentWorkKey, candidateWorkKey) {
+		return nil, ""
+	}
+	maxAge := 15 * time.Minute
+	if currentWorkKey != "" && strings.EqualFold(currentWorkKey, candidateWorkKey) {
+		maxAge = 12 * time.Hour
+	}
+	refTime := latestChannelDone.StartedAt
+	if latestChannelDone.FinishedAt != nil && !latestChannelDone.FinishedAt.IsZero() {
+		refTime = *latestChannelDone.FinishedAt
+	}
+	if !refTime.IsZero() && time.Since(refTime) > maxAge {
+		return nil, ""
+	}
+	return tools.CompletedRunToolReceipts(ctx, c.srv.Control, task.TenantID, task.PersonID, latestChannelDone.RunID), latestChannelDone.RunID
 }
 
 func firstNonEmptyString(values ...string) string {

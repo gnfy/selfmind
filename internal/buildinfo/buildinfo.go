@@ -9,7 +9,7 @@ var (
 	// Version, Commit, and BuiltAt are populated by release builds through
 	// -ldflags. They deliberately remain readable defaults for local `go test`
 	// and `go run`.
-	Version = "v0.1.0-dev"
+	Version = "v0.1.0-beta.34-dev"
 	Commit  = "dev"
 	BuiltAt = ""
 )

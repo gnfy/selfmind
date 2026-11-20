@@ -567,3 +567,118 @@ func TestRunPlanProgressPreservesAcceptance(t *testing.T) {
 		t.Fatalf("progress erased acceptance: %+v", next.Plan.Steps[0])
 	}
 }
+
+func TestSecondWorkUnitStartedCursorBoundsWindowFromFirstWorkUnitFailure(t *testing.T) {
+	ctx := context.Background()
+	store, identity, _, run := newRecoveryFixture(t)
+	first, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "start", []RunPlanStepInput{
+		{Step: "Phase 1", Status: "in_progress", WorkUnit: true},
+		{Step: "Phase 2", Status: "pending", SuccessCriteria: "Phase 2 verified", VerificationRequired: true, WorkUnit: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, s2 := first.Plan.Steps[0].StepID, first.Plan.Steps[1].StepID
+	u1, u2 := first.Plan.Steps[0].WorkUnitID, first.Plan.Steps[1].WorkUnitID
+
+	fail1, _ := json.Marshal(map[string]interface{}{"evidence": map[string]interface{}{
+		"tool_call_id": "unit1-planless-fail", "kind": "verification", "status": "failed", "started_at_unix_nano": 10, "finished_at_unix_nano": 11,
+		"command": map[string]interface{}{"command": "check1", "kind": "test", "cwd": "/workspace", "binding": map[string]interface{}{
+			"version": 1, "criterion": "Phase 1 check", "target": "doc1.md",
+		}},
+	}})
+	if _, err := store.AppendEvent(ctx, Event{RunID: run.ID, Type: "evidence.recorded", Payload: fail1}); err != nil {
+		t.Fatal(err)
+	}
+	pass1, _ := json.Marshal(map[string]interface{}{"evidence": map[string]interface{}{
+		"tool_call_id": "unit1-planless-pass", "kind": "verification", "status": "succeeded", "started_at_unix_nano": 20, "finished_at_unix_nano": 21,
+		"command": map[string]interface{}{"command": "check1-fixed", "kind": "test", "cwd": "/workspace", "binding": map[string]interface{}{
+			"version": 1, "criterion": "Phase 1 check", "target": "doc1.md",
+		}},
+	}})
+	if _, err := store.AppendEvent(ctx, Event{RunID: run.ID, Type: "evidence.recorded", Payload: pass1}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "unit 1 done, unit 2 active", []RunPlanStepInput{
+		{StepID: s1, Step: "Phase 1", Status: "completed", WorkUnitID: u1, WorkUnit: true},
+		{StepID: s2, Step: "Phase 2", Status: "in_progress", SuccessCriteria: "Phase 2 verified", VerificationRequired: true, WorkUnitID: u2, WorkUnit: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pass2, _ := json.Marshal(map[string]interface{}{"evidence": map[string]interface{}{
+		"tool_call_id": "unit2-step-pass", "kind": "verification", "status": "succeeded", "started_at_unix_nano": 30, "finished_at_unix_nano": 31,
+		"command": map[string]interface{}{"command": "check2", "kind": "test", "cwd": "/workspace", "binding": map[string]interface{}{
+			"version": 3, "step_id": s2, "criterion": "Phase 2 verified", "target": s2,
+		}},
+	}})
+	if _, err := store.AppendEvent(ctx, Event{RunID: run.ID, Type: "evidence.recorded", Payload: pass2}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "all done", []RunPlanStepInput{
+		{StepID: s1, Step: "Phase 1", Status: "completed", WorkUnitID: u1, WorkUnit: true},
+		{StepID: s2, Step: "Phase 2", Status: "completed", SuccessCriteria: "Phase 2 verified", VerificationRequired: true, WorkUnitID: u2, WorkUnit: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ValidateRunCompletion(ctx, identity.TenantID, run.ID); err != nil {
+		t.Fatalf("ValidateRunCompletion failed: %v", err)
+	}
+}
+
+func TestSecondWorkUnitIncludesPendingStepBoundVerification(t *testing.T) {
+	ctx := context.Background()
+	store, identity, _, run := newRecoveryFixture(t)
+	first, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "start", []RunPlanStepInput{
+		{Step: "Phase 1", Status: "in_progress", WorkUnit: true},
+		{Step: "Phase 2", Status: "pending", SuccessCriteria: "Phase 2 verified", VerificationRequired: true, WorkUnit: true},
+		{Step: "Phase 2 follow-up", Status: "pending", SuccessCriteria: "Phase 2 follow-up verified", VerificationRequired: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, s2, s3 := first.Plan.Steps[0].StepID, first.Plan.Steps[1].StepID, first.Plan.Steps[2].StepID
+	u1, u2 := first.Plan.Steps[0].WorkUnitID, first.Plan.Steps[1].WorkUnitID
+
+	// Verify s2 while u2 is still pending, before update_plan transitions u1 -> completed and u2 -> in_progress.
+	pass2, _ := json.Marshal(map[string]interface{}{"evidence": map[string]interface{}{
+		"tool_call_id": "unit2-pending-step-pass", "kind": "verification", "status": "succeeded", "started_at_unix_nano": 20, "finished_at_unix_nano": 21,
+		"command": map[string]interface{}{"command": "check2", "kind": "test", "cwd": "/workspace", "binding": map[string]interface{}{
+			"version": 3, "step_id": s2, "criterion": "Phase 2 verified", "target": s2,
+		}},
+	}})
+	if _, err := store.AppendEvent(ctx, Event{RunID: run.ID, Type: "evidence.recorded", Payload: pass2}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "unit 1 done, unit 2 active", []RunPlanStepInput{
+		{StepID: s1, Step: "Phase 1", Status: "completed", WorkUnitID: u1, WorkUnit: true},
+		{StepID: s2, Step: "Phase 2", Status: "completed", SuccessCriteria: "Phase 2 verified", VerificationRequired: true, WorkUnitID: u2, WorkUnit: true},
+		{StepID: s3, Step: "Phase 2 follow-up", Status: "in_progress", SuccessCriteria: "Phase 2 follow-up verified", VerificationRequired: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pass3, _ := json.Marshal(map[string]interface{}{"evidence": map[string]interface{}{
+		"tool_call_id": "unit2-followup-step-pass", "kind": "verification", "status": "succeeded", "started_at_unix_nano": 30, "finished_at_unix_nano": 31,
+		"command": map[string]interface{}{"command": "check3", "kind": "test", "cwd": "/workspace", "binding": map[string]interface{}{
+			"version": 3, "step_id": s3, "criterion": "Phase 2 follow-up verified", "target": s3,
+		}},
+	}})
+	if _, err := store.AppendEvent(ctx, Event{RunID: run.ID, Type: "evidence.recorded", Payload: pass3}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SyncRunPlan(ctx, identity.TenantID, run.ID, "all done", []RunPlanStepInput{
+		{StepID: s1, Step: "Phase 1", Status: "completed", WorkUnitID: u1, WorkUnit: true},
+		{StepID: s2, Step: "Phase 2", Status: "completed", SuccessCriteria: "Phase 2 verified", VerificationRequired: true, WorkUnitID: u2, WorkUnit: true},
+		{StepID: s3, Step: "Phase 2 follow-up", Status: "completed", SuccessCriteria: "Phase 2 follow-up verified", VerificationRequired: true},
+	}); err != nil {
+		t.Fatalf("expected pending-step check to remain in unit 2 window, got: %v", err)
+	}
+	if err := store.ValidateRunCompletion(ctx, identity.TenantID, run.ID); err != nil {
+		t.Fatalf("ValidateRunCompletion failed: %v", err)
+	}
+}

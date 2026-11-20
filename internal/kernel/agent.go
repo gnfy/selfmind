@@ -557,6 +557,9 @@ func ensureActiveSkillProviderDelivery(ctx context.Context, messages []llm.Messa
 	expected := active.Prompt(bundle.Budget.SkillMainBytes)
 	start := strings.Index(system, activeSkillPromptBegin)
 	if start < 0 {
+		if activeSkillDeliveredOrExpiredInToolMessages(messages, active) {
+			return nil
+		}
 		return fmt.Errorf("active Skill protected slice is missing before provider call")
 	}
 	relEnd := strings.Index(system[start:], activeSkillPromptEnd)
@@ -565,10 +568,81 @@ func ensureActiveSkillProviderDelivery(ctx context.Context, messages []llm.Messa
 	}
 	end := start + relEnd + len(activeSkillPromptEnd)
 	actual := system[start:end] + "\n"
-	if actual != expected {
+	if actual != expected && normalizeActiveSkillSliceActivationID(actual, active.ActivationID) != expected {
 		return fmt.Errorf("active Skill protected slice differs from activation baseline before provider call")
 	}
 	return nil
+}
+
+func normalizeActiveSkillSliceActivationID(slice, targetActivationID string) string {
+	const prefix = activeSkillPromptBegin + "\nactivation_id: "
+	if !strings.HasPrefix(slice, prefix) {
+		return slice
+	}
+	rest := slice[len(prefix):]
+	nl := strings.IndexByte(rest, '\n')
+	if nl < 0 {
+		return slice
+	}
+	return prefix + trimLine(targetActivationID, 64) + rest[nl:]
+}
+
+func activeSkillDeliveredInToolMessages(messages []llm.Message, active *ActiveSkillContext) bool {
+	if active == nil {
+		return false
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "tool" || messages[i].Name != "skill_select" {
+			continue
+		}
+		var receipt struct {
+			Success            bool   `json:"success"`
+			ContextExpired     bool   `json:"context_expired"`
+			Name               string `json:"name"`
+			DeliveryContract   int    `json:"delivery_contract"`
+			DeliveryMode       string `json:"delivery_mode"`
+			DeliveredMainBytes int    `json:"delivered_main_bytes"`
+			DeliveredMainHash  string `json:"delivered_main_hash"`
+			Instructions       string `json:"instructions"`
+		}
+		if json.Unmarshal([]byte(messages[i].Content), &receipt) != nil || !receipt.Success {
+			continue
+		}
+		if receipt.ContextExpired {
+			return false
+		}
+		return trimLine(receipt.Name, 64) == trimLine(active.Name, 64) &&
+			receipt.DeliveryMode == active.DeliveryMode &&
+			receipt.Instructions == active.DeliveredMain &&
+			receipt.DeliveredMainHash == active.DeliveredHash &&
+			receipt.DeliveredMainBytes == active.DeliveredBytes &&
+			ValidateSkillMainDeliveryReceipt(active.DeliveryContractVersion, receipt.DeliveryMode,
+				receipt.Instructions, receipt.DeliveredMainHash, receipt.DeliveredMainBytes) == nil
+	}
+	return false
+}
+
+func activeSkillDeliveredOrExpiredInToolMessages(messages []llm.Message, active *ActiveSkillContext) bool {
+	if active == nil {
+		return false
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "tool" || messages[i].Name != "skill_select" {
+			continue
+		}
+		var receipt struct {
+			Success        bool `json:"success"`
+			ContextExpired bool `json:"context_expired"`
+		}
+		if json.Unmarshal([]byte(messages[i].Content), &receipt) != nil || !receipt.Success {
+			continue
+		}
+		if receipt.ContextExpired {
+			return true
+		}
+		return activeSkillDeliveredInToolMessages(messages[:i+1], active)
+	}
+	return false
 }
 
 func emitActiveSkillDeliveryDeviation(ctx context.Context, err error) {
@@ -1057,7 +1131,10 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 	// fallback when no checkpoint exists.
 	if resumeMessages := loopResumeMessagesFromContext(ctx); len(resumeMessages) > 0 {
 		resumed := make([]llm.Message, 0, len(resumeMessages)+2)
-		if len(messages) > 0 && messages[0].Role == "system" {
+		if _, humanResume := humanWaitResumeFromContext(ctx); (humanResume || exactLoopReplayFromContext(ctx)) &&
+			resumeMessages[0].Role == "system" && strings.TrimSpace(resumeMessages[0].Content) != "" {
+			resumed = append(resumed, resumeMessages[0])
+		} else if len(messages) > 0 && messages[0].Role == "system" {
 			resumed = append(resumed, messages[0])
 		}
 		for _, message := range resumeMessages {
@@ -1241,14 +1318,17 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 	toolAvailabilityRepairIssued := false
 	toolBudgetExhausted := false
 	toolAdmissionRefused := false
+	finishAdmissionRefused := false
+	ctx = ensureRunExecutionState(ctx)
 	seedSelectedPlanCursor(ctx)
-	planSeen, unresolvedPlanSteps := selectedPlanState(ctx)
+	planSeen, unresolvedPlanSteps, unresolvedPlanPendingSteps, unresolvedPlanVerificationRequired := selectedPlanStateDetailed(ctx)
 	// acceptedPlanRead records a readable selected or accepted current-Run
 	// plan; an unreadable result cannot replace it or vouch for completion.
 	acceptedPlanRead := planSeen
 	planRepairAttempts := 0
 	actionsSincePlanUpdate, actionsAtPlanReminder := 0, 0
 	successfulFinishStatus := ""
+	proposedTransferResume := false
 	var finishRepair finishCorrection
 	tryExtendToolBudget := func(iteration int) bool {
 		if actionToolBudget <= 0 || actionToolBudget >= actionToolBudgetLimit || budgetExtensions >= strategy.normalized().MaxBudgetExtensions {
@@ -1311,6 +1391,9 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 	consumeToolResults := func(calls []llm.ToolCall, results []toolExecutionResult) {
 		actionToolsUsed -= releaseHeldToolReservations(calls, results, toolUseCounts)
 		finishRepair.observe(results, toolUseCounts)
+		if toolUseCounts["finish_run"] == 0 {
+			finishAdmissionRefused = false
+		}
 		for idx, res := range results {
 			if !res.success || idx >= len(calls) {
 				continue
@@ -1318,14 +1401,16 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 			if name := strings.TrimSpace(calls[idx].Function); name == "update_plan" || name == "work_select" {
 				// An unreadable result keeps the last accepted list. With none
 				// read yet, the gate fails closed on the request instead.
-				if unresolved, ok := acceptRunPlanReceipt(ctx, calls[idx], res); ok {
+				if unresolved, pendingCount, inProgressVerificationRequired, ok := acceptRunPlanReceiptDetailed(ctx, calls[idx], res); ok {
 					planSeen = true
 					actionsSincePlanUpdate, actionsAtPlanReminder = 0, 0
-					unresolvedPlanSteps, acceptedPlanRead = unresolved, true
+					unresolvedPlanSteps, unresolvedPlanPendingSteps, unresolvedPlanVerificationRequired, acceptedPlanRead = unresolved, pendingCount, inProgressVerificationRequired, true
 					messages = expireRuntimeControls(messages, "plan")
 				} else if name == "update_plan" && !acceptedPlanRead {
 					planSeen = true
 					unresolvedPlanSteps = requestedOpenPlanSteps(calls[idx])
+					unresolvedPlanPendingSteps = len(unresolvedPlanSteps)
+					unresolvedPlanVerificationRequired = false
 				}
 			}
 			if status, ok := finishRunStatusFromToolCall(calls[idx]); ok {
@@ -1352,6 +1437,20 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 				}
 				if json.Unmarshal([]byte(res.rawResult), &selected) == nil && selected.Success {
 					setActiveSkillWorkUnitSequence(ctx, selected.WorkUnitSequence)
+				}
+			}
+			if res.success && res.toolName == "work_select" {
+				var selection struct {
+					Action     string `json:"action"`
+					Status     string `json:"status"`
+					CommitMode string `json:"commit_mode"`
+				}
+				if json.Unmarshal([]byte(res.msg.Content), &selection) == nil && selection.Action == "resume" {
+					if selection.CommitMode == "direct" {
+						proposedTransferResume = false
+					} else if selection.Status == "proposed" || selection.Status == "corrected" {
+						proposedTransferResume = true
+					}
 				}
 			}
 			// Deferred tools share the work-unit boundary even without a Skill.
@@ -1410,18 +1509,21 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 		return answer
 	}
 	completeAnswer := func(i int, resp string, planUnresolved bool, extra ...string) string {
+		if successfulFinishStatus == "waiting_user" {
+			reportTurnPause(ctx, TurnPause{Reason: "waiting_user", Message: strings.TrimSpace(resp)})
+		}
 		history.Outcome = resp
 		completion := resolveTurnCompletion(completionSignals{
 			FinishStatus:         successfulFinishStatus,
 			ToolBudgetExhausted:  toolBudgetExhausted,
-			ToolAdmissionRefused: toolAdmissionRefused,
+			ToolAdmissionRefused: toolAdmissionRefused || (finishAdmissionRefused && (planUnresolved || toolUseCounts["finish_run"] > 0)),
 			PlanUnresolved:       planUnresolved,
 		})
 
 		// Append this turn to the spine under the same key used to load it
 		// (slim entry: user text + final answer + touched paths + how the turn
 		// ended), and refresh the task-coherent FTS index.
-		a.saveHistory(ctx, tenantID, histKey, channel, initialPrompt, resp, completion.outcomeLabel(), messages)
+		a.saveHistory(ctx, tenantID, histKey, channel, initialPrompt, resp, completion.spineOutcomeLabel(successfulFinishStatus), messages)
 
 		a.maybeTriggerBackgroundReview(tenantID, channel, messages, history)
 
@@ -1498,14 +1600,14 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 				iterationStrategy = strategy.WithActionToolsDisabled()
 			}
 		}
-		var cappedLifecycleTools []string
-		for _, name := range lifecycleToolNames() {
-			if cap := lifecycleToolCap(name); cap > 0 && toolUseCounts[name] >= cap {
-				cappedLifecycleTools = append(cappedLifecycleTools, name)
-			}
-		}
-		if len(cappedLifecycleTools) > 0 {
-			iterationStrategy = iterationStrategy.WithHiddenTools(cappedLifecycleTools...)
+		// Only hide finish_run when its attempt cap is reached (waiting for new
+		// progress or plan correction). Keep update_plan, work_select,
+		// skill_select, and skill_fallback in the exposed tool schema so
+		// calling them does not mutate the tools array and invalidate the
+		// provider Prompt Cache prefix; admitToolCalls still enforces their
+		// lifecycle attempt caps at admission time.
+		if cap := lifecycleToolCap("finish_run"); cap > 0 && toolUseCounts["finish_run"] >= cap {
+			iterationStrategy = iterationStrategy.WithHiddenTools("finish_run")
 		}
 		// A successful finish_run has committed this Run's structured outcome.
 		// The remaining provider call is for the final answer only; exposing
@@ -1843,6 +1945,7 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 			if len(requested) == 0 {
 				requested = callIDs.legacy(ExtractToolCalls(resp), i)
 			}
+			finishRepair.unlockNonDoneRetirement(requested, toolUseCounts)
 			calls, refused, droppedForBudget, droppedForLifecycle = admitToolCalls(requested, iterationStrategy, actionToolsUsed, toolUseCounts)
 			// Spend an extension already earned by prior observations before
 			// rejecting a sibling at the soft boundary. The batch itself earns
@@ -1853,6 +1956,9 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 			}
 			if len(calls) == 0 && len(refused) == 0 && legacyMarkupPresent && droppedForBudget == 0 {
 				droppedForBudget = 1
+			}
+			if proposedTransferResume && len(calls) > 0 {
+				calls, refused = filterToolCallsForProposedTransfer(calls, refused)
 			}
 			calls, deferredAcrossWorkUnitBoundary = isolateWorkUnitBoundaryCall(calls)
 			calls, deferredAcrossWatchHandoff = isolateExternalWatchHandoffCalls(calls)
@@ -1874,7 +1980,11 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 		// Sync turn to external memory providers after each assistant response
 		a.syncTurn(ctx, tenantID, messages)
 		for idx, rejected := range refused {
-			toolAdmissionRefused = true
+			if rejected.call.Function == "finish_run" {
+				finishAdmissionRefused = true
+			} else if rejected.err.code != "transfer_proposal_pending" {
+				toolAdmissionRefused = true
+			}
 			call := rejected.call
 			result := a.toolDispatchRefused(eventCh, idx, call, call.Function+"\x00"+call.Args, rejected.err)
 			messages = append(messages, result.msg)
@@ -2016,13 +2126,21 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 				if i+1 >= maxIterations {
 					maxIterations = i + 2
 				}
-				messages = append(messages, runtimeControlMessage("The requested tools are unavailable in the current strategy or turn phase. None of the refused calls was executed. Use the exposed tools to record an honest outcome, or write the answer with the missing work clearly identified. Do not repeat the unavailable action.", "notice"))
+				repairNotice := "The requested tools are unavailable in the current strategy or turn phase. None of the refused calls was executed. Use the exposed tools to record an honest outcome, or write the answer with the missing work clearly identified. Do not repeat the unavailable action."
+				if hasRefusalCode(refused, "transfer_proposal_pending") {
+					repairNotice = "A work_select resume transfer is proposed for the gateway to commit at the end of this turn, and executing tool side effects now would cancel that transfer. None of the refused calls was executed. Respond to the user now (or call finish_run) without executing effectful tools so the gateway can start the continuation run."
+				}
+				messages = append(messages, runtimeControlMessage(repairNotice, "notice"))
 				recordStep(i, StepContinueModel, "tool_availability_finalize")
 				continue
 			}
 			resp = toolBudgetSafeAssistantContent(resp)
 			if strings.TrimSpace(resp) == "" {
-				resp = "A necessary tool action was unavailable and was not executed. The remaining work is unresolved; inspect this run's refusal evidence before continuing."
+				if hasRefusalCode(refused, "transfer_proposal_pending") {
+					resp = "I found the historical work and proposed its continuation for the gateway to start after this turn."
+				} else {
+					resp = "A necessary tool action was unavailable and was not executed. The remaining work is unresolved; inspect this run's refusal evidence before continuing."
+				}
 			}
 			messages[assistantMessageIndex].Content = resp
 		}
@@ -2089,6 +2207,19 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 		}
 
 		planUnresolved := planSeen && len(unresolvedPlanSteps) > 0 && successfulFinishStatus == ""
+		// When all prior steps are resolved (0 pending steps), only the final
+		// in_progress step remains, and the model has executed at least one
+		// substantive action tool since advancing to that final step, allow a
+		// direct final answer to auto-close the tail in_progress step without
+		// discarding the response for an extra bookkeeping round-trip, provided
+		// durable plan persistence and any required verification succeed.
+		if planUnresolved && acceptedPlanRead && len(unresolvedPlanSteps) == 1 && unresolvedPlanPendingSteps == 0 && actionsSincePlanUpdate > 0 {
+			if autoCloseTailInProgressPlanStep(ctx, eventCh, unresolvedPlanVerificationRequired) {
+				unresolvedPlanSteps = nil
+				unresolvedPlanVerificationRequired = false
+				planUnresolved = false
+			}
+		}
 		if planUnresolved && planRepairAttempts < 2 && toolUseCounts["update_plan"] < lifecycleToolCap("update_plan") {
 			planRepairAttempts++
 			// The gate sends this answer back. It is not kept: the next answer

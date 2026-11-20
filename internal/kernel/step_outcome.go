@@ -42,6 +42,20 @@ func (c turnCompletion) outcomeLabel() string {
 	return c.Status + ": " + c.Reason
 }
 
+// spineOutcomeLabel preserves an explicit non-done finish_run status
+// (waiting_user, waiting_external, blocked) in the Work Spine trajectory so
+// [Prior work record] renders the accurate turn_outcome and resume_hint while
+// turnCompletion.Status remains "completed" for turn-level stream events.
+func (c turnCompletion) spineOutcomeLabel(finishStatus string) string {
+	if c.Status == "completed" {
+		switch strings.TrimSpace(finishStatus) {
+		case "waiting_user", "waiting_external", "blocked":
+			return strings.TrimSpace(finishStatus)
+		}
+	}
+	return c.outcomeLabel()
+}
+
 // completionSignals is the loop state that decides how a turn is reported.
 type completionSignals struct {
 	FinishStatus         string // structured finish_run status, "" if none

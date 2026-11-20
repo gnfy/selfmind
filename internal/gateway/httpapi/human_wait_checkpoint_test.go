@@ -753,3 +753,79 @@ func TestHumanWaitContinuationKeepsScopeAndCurrentNarrowing(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossSessionCLIAnswerAdoptsAnsweringSessionWhenOriginDetached(t *testing.T) {
+	for _, kind := range []string{"approval", "clarification"} {
+		t.Run(kind, func(t *testing.T) {
+			daemon, store, provider, owner := newHumanWaitServer(t)
+			provider.clarification = kind == "clarification"
+			ctx := context.Background()
+			ws := humanWaitWorkspace(t, store, owner, "origin")
+			startHumanWait(t, daemon, ws, "origin-cli")
+			var parentID, waitID string
+			waitUntil(t, 2*time.Second, func() bool {
+				if kind == "approval" {
+					pending, _ := store.ListApprovalRequests(ctx, owner.TenantID, owner.PersonID, "pending", 10)
+					if len(pending) == 1 && pending[0].WaiterState == "parked" {
+						parentID, waitID = pending[0].RunID, pending[0].ID
+					}
+				} else {
+					pending, _ := store.ListClarifyRequests(ctx, owner.TenantID, owner.PersonID, "pending", 10)
+					if len(pending) == 1 && pending[0].ParkedAt != nil {
+						parentID, waitID = pending[0].RunID, pending[0].ID
+					}
+				}
+				return parentID != "" && daemon.coordinator().activeCount(owner.PersonID) == 0
+			}, "human wait did not park")
+
+			answering, closeAnswering := daemon.events().subscribe(owner.PersonID, "answering-cli", "")
+			defer closeAnswering()
+
+			req := api.MessageRequest{Platform: "cli", PlatformUserID: "local", Channel: "answering-cli", Content: "/approve " + waitID}
+			if kind == "clarification" {
+				req.Content = "json"
+				req.ClarifyID = waitID
+			}
+			response, code := daemon.ProcessMessage(ctx, req)
+			if code != 200 || response.Error != "" {
+				t.Fatalf("cross-session CLI answer: %d %+v", code, response)
+			}
+
+			var sawDelta, sawForeground, sawFinal bool
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			for !sawFinal {
+				select {
+				case event := <-answering.ch:
+					if event.RunID == parentID {
+						continue
+					}
+					if event.Channel != "answering-cli" {
+						t.Fatalf("answering session received foreign channel event: %+v", event)
+					}
+					switch event.Type {
+					case "assistant.delta":
+						sawDelta = true
+					case "run.started":
+						sawForeground = strings.Contains(string(event.Payload), `"presentation":"foreground"`)
+					case "run.finished":
+						sawFinal = strings.Contains(string(event.Payload), "final_answer")
+					}
+				case <-deadline.C:
+					t.Fatalf("answering session missed stream/final: delta=%v foreground=%v final=%v", sawDelta, sawForeground, sawFinal)
+				}
+			}
+			if !sawDelta || !sawForeground {
+				t.Fatalf("answering session did not receive foreground stream: delta=%v foreground=%v", sawDelta, sawForeground)
+			}
+			prefix := "approval-resume:"
+			if kind == "clarification" {
+				prefix = "clarify-resume:"
+			}
+			queued, err := store.GetQueuedByIdempotencyKey(ctx, owner.TenantID, prefix+waitID)
+			if err != nil || queued == nil || queued.Platform != "cli" || queued.Channel != "answering-cli" || queued.ReplyToRunID != parentID {
+				t.Fatalf("continuation did not adopt answering CLI session: %+v %v", queued, err)
+			}
+		})
+	}
+}

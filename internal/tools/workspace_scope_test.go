@@ -277,3 +277,47 @@ func TestDelegatedCallsResolveTheirRunScopeOrNone(t *testing.T) {
 		t.Fatalf("a call without a run no longer resolves by person: seen=%q err=%v", seen, err)
 	}
 }
+
+func TestWorkspaceScopeMiddlewareStripsRedundantCwdCdPrefix(t *testing.T) {
+	workspace := t.TempDir()
+	cicdDir := filepath.Join(workspace, "cicd")
+	if err := os.MkdirAll(cicdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer SetExecutionScope("person_cwd", ExecutionScope{
+		PersonID: "person_cwd", WorkspaceRoot: workspace, AllowedRoots: []string{workspace},
+	})()
+	var seenCwd, seenCmd string
+	exec := WorkspaceScopeMiddleware()(func(args map[string]interface{}) (string, error) {
+		seenCwd, _ = args["cwd"].(string)
+		seenCmd, _ = args["command"].(string)
+		return "ok", nil
+	})
+	if _, err := exec(map[string]interface{}{
+		"_tenant_id": "person_cwd",
+		"_tool_name": "terminal",
+		"cwd":        "cicd",
+		"command":    "cd cicd && git status -sb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seenCwd != cicdDir || seenCmd != "git status -sb" {
+		t.Fatalf("expected redundant cd prefix stripped, got cwd=%q cmd=%q", seenCwd, seenCmd)
+	}
+
+	// If a nested cicd/cicd directory actually exists, preserve the command.
+	if err := os.MkdirAll(filepath.Join(cicdDir, "cicd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec(map[string]interface{}{
+		"_tenant_id": "person_cwd",
+		"_tool_name": "terminal",
+		"cwd":        "cicd",
+		"command":    "cd cicd && git status -sb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seenCmd != "cd cicd && git status -sb" {
+		t.Fatalf("expected nested existing directory cd preserved, got cmd=%q", seenCmd)
+	}
+}

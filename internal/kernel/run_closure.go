@@ -1,6 +1,10 @@
 package kernel
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"selfmind/internal/kernel/llm"
+)
 
 const maxFinishStateRecoveries = 3
 
@@ -57,6 +61,24 @@ func (f *finishCorrection) observe(results []toolExecutionResult, counts map[str
 			counts["finish_run"] = max(0, counts["finish_run"]-1)
 			f.recoveries++
 			f.pending = false
+		}
+	}
+}
+
+// unlockNonDoneRetirement allows retiring a Run with an honest non-done status
+// (e.g. verification_partial, blocked, waiting_user) after a done attempt was
+// rejected for an unmet precondition, without requiring a new check first.
+func (f *finishCorrection) unlockNonDoneRetirement(requested []llm.ToolCall, counts map[string]int) {
+	if !f.pending || f.recoveries >= maxFinishStateRecoveries || counts["finish_run"] <= 0 {
+		return
+	}
+	for _, call := range requested {
+		status, ok := finishRunStatusFromToolCall(call)
+		if ok && status != "done" {
+			counts["finish_run"] = max(0, counts["finish_run"]-1)
+			f.recoveries++
+			f.pending = false
+			return
 		}
 	}
 }

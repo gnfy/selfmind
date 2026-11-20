@@ -2,6 +2,8 @@ package tools
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"io/fs"
 	"sort"
 	"strconv"
@@ -131,21 +133,26 @@ func fanoutStatement(stmt *syntax.Stmt, values map[string]string, seen map[strin
 			}
 			return true
 		}
-		if len(cmd.Assigns) != 0 {
+		if len(cmd.Assigns) != 0 && !benignObservationCallAssigns(cmd.Assigns, values) {
 			return false
 		}
 		args, ok := fanoutFields(cmd.Args, values)
 		if !ok {
-			if (name == "echo" || (name == "printf" && !printfMutatesBindings(cmd.Args[1:]))) && fanoutPresentationArgsKnown(cmd.Args[1:], values) {
+			if (name == "echo" || (name == "printf" && !printfMutatesBindings(cmd.Args[1:]))) && fanoutPresentationArgsKnown(cmd.Args[1:], values, seen) {
 				return true
 			}
-			return false
+			if remoteObservationCall(cmd) {
+				args, ok = fanoutRemoteCallFields(cmd.Args, values, seen)
+			}
+			if !ok {
+				return false
+			}
 		}
 		if remoteObservationCall(cmd) {
 			if !fanoutTargetArgumentsKnown(cmd.Args, values) {
 				return false
 			}
-			encoded, _ := json.Marshal(args)
+			encoded, _ := json.Marshal(fanoutTargetKeyArgs(cmd.Args, args))
 			key := string(encoded)
 			if seen[key] {
 				return false
@@ -226,7 +233,7 @@ func fanoutGuardIfClause(cmd *syntax.IfClause, values map[string]string, seen ma
 	return true
 }
 
-func fanoutPresentationArgsKnown(words []*syntax.Word, values map[string]string) bool {
+func fanoutPresentationArgsKnown(words []*syntax.Word, values map[string]string, seen map[string]bool) bool {
 	for _, word := range words {
 		if word == nil {
 			continue
@@ -259,9 +266,12 @@ func fanoutPresentationArgsKnown(words []*syntax.Word, values map[string]string)
 					known = false
 					return false
 				}
-				subSeen := map[string]bool{}
+				targetSeen := seen
+				if targetSeen == nil {
+					targetSeen = map[string]bool{}
+				}
 				for _, subStmt := range n.Stmts {
-					if !fanoutStatement(subStmt, values, subSeen, true) {
+					if !fanoutStatement(subStmt, values, targetSeen, true) {
 						known = false
 						return false
 					}
@@ -607,6 +617,118 @@ func fanoutFields(words []*syntax.Word, values map[string]string) ([]string, boo
 	return fields, err == nil && !globbed
 }
 
+func fanoutRemoteCallFields(words []*syntax.Word, values map[string]string, seen map[string]bool) ([]string, bool) {
+	if fields, ok := fanoutFields(words, values); ok {
+		return fields, true
+	}
+	cmdSubstValues := map[*syntax.CmdSubst]string{}
+	var pendingSeen []string
+	for _, word := range words {
+		if word == nil {
+			continue
+		}
+		if len(word.Parts) > 0 {
+			if lit, ok := word.Parts[0].(*syntax.Lit); ok && strings.HasPrefix(lit.Value, "~") {
+				return nil, false
+			}
+		}
+		copyWord := *word
+		if syntax.SplitBraces(&copyWord) {
+			return nil, false
+		}
+		known := true
+		syntax.Walk(word, func(node syntax.Node) bool {
+			if node == nil || !known {
+				return false
+			}
+			switch n := node.(type) {
+			case *syntax.Word:
+				if len(n.Parts) > 0 {
+					if lit, ok := n.Parts[0].(*syntax.Lit); ok && strings.HasPrefix(lit.Value, "~") {
+						known = false
+					}
+				}
+			case *syntax.ProcSubst, *syntax.ArithmExp, *syntax.ExtGlob, *syntax.BraceExp:
+				known = false
+			case *syntax.CmdSubst:
+				if len(n.Stmts) == 0 {
+					known = false
+					return false
+				}
+				subSeen := map[string]bool{}
+				for _, subStmt := range n.Stmts {
+					if !fanoutStatement(subStmt, values, subSeen, true) {
+						known = false
+						return false
+					}
+				}
+				if len(subSeen) == 0 {
+					known = false
+					return false
+				}
+				keys := make([]string, 0, len(subSeen))
+				for k := range subSeen {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				pendingSeen = append(pendingSeen, keys...)
+				cmdSubstValues[n] = "__obs_" + strings.Join(keys, "|")
+				return false
+			case *syntax.ParamExp:
+				if n.Param == nil || n.Excl || n.Length || n.Index != nil || n.Slice != nil || n.Repl != nil || n.Names != 0 {
+					known = false
+					break
+				}
+				if _, ok := values[n.Param.Value]; !ok {
+					known = false
+				}
+				if n.Exp != nil {
+					pattern, static := staticObservationWord(n.Exp.Word)
+					if !static || strings.ContainsAny(pattern, "?[]") {
+						known = false
+					}
+					switch n.Exp.Op {
+					case syntax.RemSmallPrefix, syntax.RemLargePrefix, syntax.RemSmallSuffix, syntax.RemLargeSuffix:
+					default:
+						known = false
+					}
+				}
+			}
+			return known
+		})
+		if !known {
+			return nil, false
+		}
+	}
+	cfg := fanoutExpansion(values)
+	globbed := false
+	cfg.ReadDir2 = func(string) ([]fs.DirEntry, error) {
+		globbed = true
+		return nil, fs.ErrNotExist
+	}
+	cfg.CmdSubst = func(w io.Writer, cs *syntax.CmdSubst) error {
+		val, ok := cmdSubstValues[cs]
+		if !ok {
+			return errors.New("unknown command substitution")
+		}
+		_, err := io.WriteString(w, val)
+		return err
+	}
+	fields, err := expand.Fields(cfg, words...)
+	if err != nil || globbed {
+		return nil, false
+	}
+	if seen != nil {
+		for _, k := range pendingSeen {
+			if seen[k] {
+				return nil, false
+			}
+			seen[k] = true
+		}
+	}
+	return fields, true
+}
+
 var commonFanoutTargetFlags = map[string]bool{
 	"--image-ids": true, "--names": true, "--name": true,
 	"--repository-name": true, "--repository-names": true,
@@ -625,6 +747,38 @@ var commonFanoutTargetFlags = map[string]bool{
 	"--bucket": true, "--key": true, "--prefix": true,
 	"-n": true, "--namespace": true, "--context": true, "--app": true, "-l": true, "--selector": true,
 	"-R": true, "--repo": true, "--project": true, "--region": true, "-w": true, "--workflow": true, "--branch": true, "-b": true,
+}
+
+var fanoutPresentationFlags = map[string]bool{
+	"--jq": true, "-q": true, "--query": true,
+	"--format": true, "--template": true, "--filter": true,
+}
+
+func fanoutTargetKeyArgs(words []*syntax.Word, args []string) []string {
+	if len(args) == 0 || len(words) != len(args) {
+		return args
+	}
+	out := append([]string(nil), args...)
+	priorFlag := ""
+	for i := 1; i < len(out); i++ {
+		arg := out[i]
+		if strings.HasPrefix(arg, "-") {
+			name, _, attached := strings.Cut(arg, "=")
+			if attached && fanoutPresentationFlags[name] {
+				out[i] = name + "=<presentation>"
+			}
+			priorFlag = name
+			if attached {
+				priorFlag = ""
+			}
+			continue
+		}
+		if priorFlag != "" && fanoutPresentationFlags[priorFlag] {
+			out[i] = "<presentation>"
+		}
+		priorFlag = ""
+	}
+	return out
 }
 
 // Positional resources and explicitly catalogued target flags may vary.
@@ -647,14 +801,14 @@ func fanoutTargetArgumentsKnown(words []*syntax.Word, values map[string]string) 
 	priorFlag := ""
 	for i := 1; i < len(words); i++ {
 		_, static := staticObservationWord(words[i])
-		fields, known := fanoutFields([]*syntax.Word{words[i]}, values)
+		fields, known := fanoutRemoteCallFields([]*syntax.Word{words[i]}, values, nil)
 		if !known || len(fields) != 1 {
 			return false
 		}
 		flag := fields[0]
 		if strings.HasPrefix(flag, "-") {
 			name, _, attached := strings.Cut(flag, "=")
-			if !static && !selector(name) {
+			if !static && !selector(name) && !(attached && fanoutPresentationFlags[name]) {
 				return false
 			}
 			priorFlag = name
@@ -663,7 +817,7 @@ func fanoutTargetArgumentsKnown(words []*syntax.Word, values map[string]string) 
 			}
 			continue
 		}
-		if !static && priorFlag != "" && !selector(priorFlag) {
+		if !static && priorFlag != "" && !selector(priorFlag) && !fanoutPresentationFlags[priorFlag] {
 			return false
 		}
 		priorFlag = ""

@@ -363,7 +363,23 @@ func TestRecallExpansionAddsVariants(t *testing.T) {
 	}
 
 	with := NewRecallEngine(store, mem, &scriptedExpander{result: "tetris puzzle"})
-	slices, stats = with.Select(context.Background(), identity.TenantID, identity.PersonID, "", "improve the falling blocks arcade thing")
+	// The worker is asynchronous. Supply its completed result at the actual
+	// selection boundary instead of assuming a goroutine ran before lexical I/O.
+	ctx := context.Background()
+	queryText := "improve the falling blocks arcade thing"
+	worker, cancel := with.startExpansion(ctx, queryText)
+	defer cancel()
+	ready := make(chan recallExpansionResult, 1)
+	select {
+	case result := <-worker:
+		ready <- result
+	case <-time.After(time.Second):
+		t.Fatal("fixture expansion did not finish")
+	}
+	raw := recallTerms(queryText)
+	terms, count := boundedRecallTerms(raw, nil, recallMaxTerms)
+	query := RecallQuery{TenantID: identity.TenantID, PersonID: identity.PersonID, Message: queryText, Terms: terms, RawTermCount: count}
+	slices, stats = with.selectRecallCandidates(ctx, query, raw, ready, time.Now(), RecallStats{Candidates: map[string]int{}, Sources: map[string]int{}})
 	if !stats.Expanded {
 		t.Fatalf("expansion must be reported in stats")
 	}

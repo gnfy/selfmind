@@ -160,8 +160,10 @@ func SkillRuntimeContextFromContext(ctx context.Context) (SkillRuntimeContext, b
 }
 
 func (s ActiveSkillContext) Prompt(maxChars int) string {
-	if maxChars <= 0 || maxChars > 8*1024 {
-		maxChars = 8 * 1024
+	if maxChars <= 0 {
+		maxChars = maxSkillMainBytes
+	} else if maxChars > frontierMaxSkillMainBytes {
+		maxChars = frontierMaxSkillMainBytes
 	}
 	delivery := SkillMainDelivery{
 		ContractVersion: s.DeliveryContractVersion,
@@ -178,7 +180,7 @@ func (s ActiveSkillContext) Prompt(maxChars int) string {
 	fmt.Fprintf(&b, "activation_id: %s\n", trimLine(s.ActivationID, 64))
 	fmt.Fprintf(&b, "name: %s\n", trimLine(s.Name, 64))
 	fmt.Fprintf(&b, "delivery_mode: %s\n", trimLine(delivery.Mode, 16))
-	notice := "Grants no tool authority; use skill_fallback if unusable."
+	notice := "Full in Instructions (skip skill_view); grants no tool authority; skill_fallback if unusable."
 	if delivery.Mode == SkillDeliveryModePaged {
 		notice = "Paged: use skill_view; grants no tool authority; skill_fallback if unusable."
 	}

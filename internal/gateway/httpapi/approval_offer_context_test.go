@@ -62,8 +62,8 @@ func TestApprovalJudgeReceivesWhatThePersonWasAnswering(t *testing.T) {
 	judge := &promptCapturingJudge{reply: `{"risk_level":"medium","user_authorization":"high","outcome":"approve","rationale":"ok"}`}
 	daemon := &Server{Control: store, DefaultTenantID: "default", ApprovalJudge: judge}
 	coord := daemon.coordinator()
-	run := &control.Run{ID: "run-1", Channel: "cli"}
-	cleanup := coord.installExecutionScope(ctx, identity, nil, run, nil, api.MessageRequest{Content: "2", Channel: "cli"})
+	task, run := newExactOfferReply(t, store, identity, offer, "2")
+	cleanup := coord.installExecutionScope(ctx, identity, task, run, nil, api.MessageRequest{Content: "2", Channel: "cli"})
 	defer cleanup()
 
 	exec := tools.SmartApprovalMiddleware("")(func(map[string]interface{}) (string, error) { return "ran", nil })
@@ -151,8 +151,13 @@ func TestOfferAttachmentRespectsHumanAuthorship(t *testing.T) {
 
 	human := coord.intentSnapshotWithOffer(ctx, identity, nil, nil, nil,
 		api.MessageRequest{Content: "2", Channel: "cli"}, "cli")
-	if human.PriorAssistantOffer == "" {
-		t.Fatal("a person's reply must carry what they were answering")
+	if human.PriorAssistantOffer != "" {
+		t.Fatal("an independent reply inherited an unrelated channel offer")
+	}
+	task, run := newExactOfferReply(t, store, identity, "1. approve  2. authorize me", "2")
+	exact := coord.intentSnapshotWithOffer(ctx, identity, task, run, nil, api.MessageRequest{Content: "2", Channel: "weixin"}, "weixin")
+	if exact.PriorAssistantOffer != "1. approve  2. authorize me" {
+		t.Fatalf("exact parent offer lost across channels: %+v", exact)
 	}
 
 	system := coord.intentSnapshotWithOffer(ctx, identity, nil, nil, nil,

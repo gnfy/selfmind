@@ -29,7 +29,7 @@ func (r TaskRuntimeContext) requiredPrompt() string {
 		if r.PlanVersion > 0 {
 			fmt.Fprintf(&b, "plan_version: %d\n", r.PlanVersion)
 		}
-		b.WriteString("\n## Current Run Plan\nCurrent Run step IDs. Preserve criteria and independent unfinished work; update_plan mode=patch sends only changed step_id/status entries; omitted steps stay unchanged. Use snapshot mode to add or reorder steps. Every accepted result is complete. Bind verify to step_id. Explicitly justify cancellations or replacements.\n")
+		b.WriteString("\n## Current Run Plan\nCurrent Run step IDs. Preserve criteria and independent unfinished work; update_plan mode=patch sends only changed step_id/status entries; omitted steps stay unchanged. Use snapshot mode to add or reorder steps. Completed prior work units (plan_status=done) are historical records only—do not re-execute or re-report their deliverables as the current turn's output. Every accepted result is complete. Bind verify to step_id. Explicitly justify cancellations or replacements.\n")
 		for _, step := range r.Plan {
 			fmt.Fprintf(&b, "- step_id=%s [%s] %s; success_criteria=%q verification_required=%t\n", step.StepID, step.Status, step.Step, step.SuccessCriteria, step.VerificationRequired)
 			if step.CancellationDisposition != "" {
@@ -107,14 +107,31 @@ func appendOptionalContext(core, optional string, budget int) string {
 }
 
 func selectedPlanState(ctx context.Context) (bool, []string) {
+	seen, unresolved, _, _ := selectedPlanStateDetailed(ctx)
+	return seen, unresolved
+}
+
+func selectedPlanStateWithPending(ctx context.Context) (bool, []string, int) {
+	seen, unresolved, pendingCount, _ := selectedPlanStateDetailed(ctx)
+	return seen, unresolved, pendingCount
+}
+
+func selectedPlanStateDetailed(ctx context.Context) (bool, []string, int, bool) {
 	runtime, ok := TaskRuntimeContextFromContext(ctx)
 	if !ok || len(runtime.Plan) == 0 {
-		return false, nil
+		return false, nil, 0, false
 	}
 	var unresolved []string
+	pendingCount := 0
+	inProgressVerificationRequired := false
 	for _, step := range runtime.Plan {
 		if step.Status == "completed" || step.Status == "cancelled" {
 			continue
+		}
+		if step.Status != "in_progress" {
+			pendingCount++
+		} else if step.VerificationRequired {
+			inProgressVerificationRequired = true
 		}
 		name := strings.TrimSpace(step.Step)
 		if name == "" {
@@ -122,5 +139,5 @@ func selectedPlanState(ctx context.Context) (bool, []string) {
 		}
 		unresolved = append(unresolved, name)
 	}
-	return true, unresolved
+	return true, unresolved, pendingCount, inProgressVerificationRequired
 }

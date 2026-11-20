@@ -501,6 +501,7 @@ before normal agent dispatch.
 /approvals [grants|revoke <n>]
 /approve <n|id|all> [run]
 /reject <n|id|all>
+/answer <clarify_id> <answer>
 /mode [on-request|read-only|auto-edit|full-auto|smart]
 /tools readonly [<server>/<tool> on|off]
 /stop [n|run_id]

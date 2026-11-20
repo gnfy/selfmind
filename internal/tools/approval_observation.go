@@ -91,6 +91,7 @@ var observationRules = []observationRule{
 	{program: "basename", anyArgs: true, credentialSafe: true, readsState: readsNoState}, {program: "dirname", anyArgs: true, credentialSafe: true, readsState: readsNoState},
 	{program: "ps", anyArgs: true}, {program: "lsof", anyArgs: true}, {program: "pgrep", anyArgs: true},
 	{program: "df", anyArgs: true}, {program: "du", anyArgs: true}, {program: "uptime", anyArgs: true},
+	{program: "free", anyArgs: true}, {program: "vm_stat", anyArgs: true},
 	{program: "uname", anyArgs: true, credentialSafe: true, readsState: readsNoState},
 	{program: "hostname", anyArgs: true, credentialSafe: true, readsState: readsNoState, verify: func(args []string) bool { return len(args) == 0 }},
 	{program: "sw_vers", anyArgs: true, credentialSafe: true, readsState: readsNoState},
@@ -99,10 +100,30 @@ var observationRules = []observationRule{
 	{program: "grep", anyArgs: true}, {program: "rg", anyArgs: true, verify: rgObservationArgs},
 	{program: "jq", anyArgs: true, credentialSafe: true, reject: []string{"-i", "--in-place"}, readsState: jqReadsFile},
 	{program: "yq", anyArgs: true, verify: yqObservationArgs, readsState: yqReadsFile},
-	{program: "git", verify: gitObservationArgs, prefixes: [][]string{{"status"}, {"diff"}, {"log"}, {"show"}, {"rev-parse"}, {"rev-list"}, {"grep"}, {"merge-base"}, {"ls-files"}, {"ls-tree"}, {"cat-file"}, {"describe"}, {"remote", "get-url"}, {"ls-remote"}}},
+	{program: "git", verify: gitObservationArgs, prefixes: [][]string{{"status"}, {"diff"}, {"log"}, {"show"}, {"rev-parse"}, {"rev-list"}, {"grep"}, {"merge-base"}, {"ls-files"}, {"ls-tree"}, {"cat-file"}, {"describe"}, {"remote", "get-url"}, {"ls-remote"}, {"branch"}, {"tag"}, {"remote"}, {"shortlog"}, {"blame"}}},
 	{program: "gcloud", external: true, credentialSafe: true, prefixes: [][]string{{"auth", "list"}, {"builds", "list"}, {"builds", "describe"}, {"builds", "triggers", "list"}, {"builds", "triggers", "describe"}, {"run", "services", "list"}, {"run", "services", "describe"}, {"container", "clusters", "list"}, {"container", "clusters", "describe"}, {"projects", "list"}, {"projects", "describe"}, {"projects", "get-iam-policy"}, {"config", "list"}, {"config", "get-value"}, {"artifacts", "repositories", "list"}, {"artifacts", "docker", "images", "list"}, {"artifacts", "docker", "tags", "list"}, {"artifacts", "docker", "versions", "list"}}},
-	{program: "aws", external: true, credentialSafe: true, targetValueFlags: []string{"--ids", "--stack-name"}, prefixes: [][]string{{"sts", "get-caller-identity"}, {"codebuild", "batch-get-builds"}, {"codebuild", "batch-get-projects"}, {"codebuild", "list-builds"}, {"codebuild", "list-builds-for-project"}, {"codepipeline", "get-pipeline-execution"}, {"codepipeline", "list-pipeline-executions"}, {"iam", "get-role"}, {"iam", "get-role-policy"}, {"iam", "get-policy"}, {"iam", "get-policy-version"}, {"iam", "list-roles"}, {"iam", "list-policies"}, {"iam", "list-role-policies"}, {"iam", "list-attached-role-policies"}, {"iam", "simulate-principal-policy"}, {"kms", "describe-key"}, {"kms", "get-key-policy"}, {"kms", "list-keys"}, {"kms", "list-aliases"}, {"ssm", "describe-parameters"}, {"logs", "get-log-events"}}},
-	{program: "kubectl", external: true, credentialSafe: true, prefixes: [][]string{{"get"}, {"describe"}, {"diff"}, {"logs"}, {"version"}, {"cluster-info"}, {"auth", "can-i"}, {"config", "get-contexts"}, {"config", "current-context"}, {"config", "get-clusters"}}, reject: []string{"secret", "secrets", "--raw"}, readsState: kubectlReadsState},
+	{program: "aws", external: true, credentialSafe: true, targetValueFlags: []string{"--ids", "--stack-name"}, prefixes: [][]string{
+		{"sts", "get-caller-identity"},
+		{"codebuild", "batch-get-builds"}, {"codebuild", "batch-get-projects"}, {"codebuild", "list-builds"}, {"codebuild", "list-builds-for-project"},
+		{"codepipeline", "get-pipeline-execution"}, {"codepipeline", "list-pipeline-executions"},
+		{"iam", "get-role"}, {"iam", "get-role-policy"}, {"iam", "get-policy"}, {"iam", "get-policy-version"}, {"iam", "list-roles"}, {"iam", "list-policies"}, {"iam", "list-role-policies"}, {"iam", "list-attached-role-policies"}, {"iam", "simulate-principal-policy"},
+		{"kms", "describe-key"}, {"kms", "get-key-policy"}, {"kms", "list-keys"}, {"kms", "list-aliases"},
+		{"ssm", "describe-parameters"},
+		{"logs", "get-log-events"}, {"logs", "describe-log-groups"}, {"logs", "describe-log-streams"}, {"logs", "filter-log-events"},
+		{"ec2", "describe-instances"}, {"ec2", "describe-instance-status"}, {"ec2", "describe-security-groups"}, {"ec2", "describe-vpcs"}, {"ec2", "describe-subnets"},
+		{"ecs", "list-clusters"}, {"ecs", "describe-clusters"}, {"ecs", "list-services"}, {"ecs", "describe-services"}, {"ecs", "list-tasks"}, {"ecs", "describe-tasks"}, {"ecs", "describe-task-definition"},
+		{"eks", "list-clusters"}, {"eks", "describe-cluster"}, {"eks", "list-nodegroups"}, {"eks", "describe-nodegroup"},
+		{"rds", "describe-db-instances"}, {"rds", "describe-db-clusters"}, {"rds", "describe-events"},
+		{"elbv2", "describe-load-balancers"}, {"elbv2", "describe-target-groups"}, {"elbv2", "describe-target-health"}, {"elbv2", "describe-listeners"}, {"elbv2", "describe-rules"},
+		{"cloudwatch", "describe-alarms"}, {"cloudwatch", "get-metric-data"}, {"cloudwatch", "get-metric-statistics"}, {"cloudwatch", "list-metrics"},
+		{"lambda", "list-functions"}, {"lambda", "get-function"}, {"lambda", "get-function-configuration"},
+		{"cloudformation", "describe-stacks"}, {"cloudformation", "describe-stack-events"}, {"cloudformation", "describe-stack-resources"}, {"cloudformation", "list-stacks"},
+		{"s3", "ls"}, {"s3api", "list-buckets"}, {"s3api", "list-objects-v2"}, {"s3api", "head-object"}, {"s3api", "get-bucket-location"},
+		{"route53", "list-hosted-zones"}, {"route53", "list-resource-record-sets"}, {"route53", "get-dnssec"},
+		{"dynamodb", "list-tables"}, {"dynamodb", "describe-table"},
+		{"sqs", "list-queues"}, {"sqs", "get-queue-attributes"}, {"sns", "list-topics"}, {"sns", "list-subscriptions"},
+	}},
+	{program: "kubectl", external: true, credentialSafe: true, prefixes: [][]string{{"get"}, {"describe"}, {"diff"}, {"logs"}, {"version"}, {"cluster-info"}, {"auth", "can-i"}, {"config", "get-contexts"}, {"config", "current-context"}, {"config", "get-clusters"}, {"top", "pods"}, {"top", "pod"}, {"top", "nodes"}, {"top", "node"}, {"events"}, {"api-resources"}, {"api-versions"}, {"explain"}}, reject: []string{"secret", "secrets", "--raw"}, readsState: kubectlReadsState},
 	{program: "helm", external: true, credentialSafe: true, prefixes: [][]string{{"list"}, {"status"}, {"history"}, {"show"}, {"search"}, {"template"}, {"lint"}, {"env"}, {"version"}}, readsState: helmReadsState},
 	// `gh api` defaults to GET but can perform every method through the same
 	// subcommand, so the verb decides whether this is an observation. A
@@ -110,8 +131,12 @@ var observationRules = []observationRule{
 	// and `-XDELETE` as GETs. ghObservationSafe parses the verb with the same
 	// function the class derivation uses. A request body still disqualifies the
 	// call outright, whatever its verb.
-	{program: "gh", external: true, credentialSafe: true, verify: ghObservationSafe, reject: []string{"--input", "--field", "-f ", "-f=", "--raw-field", "-f'"}, prefixes: [][]string{{"pr", "view"}, {"pr", "list"}, {"pr", "status"}, {"run", "view"}, {"run", "list"}, {"repo", "view"}, {"release", "view"}, {"release", "list"}, {"status"}, {"api"}}},
+	{program: "gh", external: true, credentialSafe: true, verify: ghObservationSafe, reject: []string{"--input", "--field", "-f ", "-f=", "--raw-field", "-f'"}, prefixes: [][]string{{"pr", "view"}, {"pr", "list"}, {"pr", "status"}, {"issue", "view"}, {"issue", "list"}, {"issue", "status"}, {"run", "view"}, {"run", "list"}, {"repo", "view"}, {"release", "view"}, {"release", "list"}, {"status"}, {"api"}}},
 	{program: "argocd", external: true, credentialSafe: true, prefixes: [][]string{{"app", "get"}, {"app", "list"}, {"app", "diff"}, {"app", "manifests"}, {"version"}, {"account", "get-user-info"}}, readsState: argocdReadsState},
+	{program: "docker", credentialSafe: true, verify: dockerObservationArgs, reject: []string{"--config", "--host", "--tls", "--tlsverify", "--tlscacert", "--tlscert", "--tlskey", "--follow"}, prefixes: [][]string{{"ps"}, {"images"}, {"image", "ls"}, {"container", "ls"}, {"inspect"}, {"logs"}, {"stats", "--no-stream"}, {"version"}, {"info"}, {"network", "ls"}, {"volume", "ls"}, {"compose", "ps"}, {"compose", "logs"}}},
+	{program: "go", credentialSafe: true, verify: goObservationArgs, readsState: goReadsState, prefixes: [][]string{{"version"}, {"env"}, {"list"}}},
+	{program: "dig", external: true, credentialSafe: true, anyArgs: true, reject: []string{"-f"}},
+	{program: "nslookup", external: true, credentialSafe: true, anyArgs: true},
 }
 
 var observationRuleByProgram = func() map[string]observationRule {

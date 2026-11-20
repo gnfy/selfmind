@@ -223,3 +223,34 @@ func TestControlObjectsFollowTheRunAfterDirectClaim(t *testing.T) {
 		t.Fatalf("unknown run must not rewrite the thread id: %+v err=%v", orphan, err)
 	}
 }
+
+func TestClaimInteractionContinuationInheritsParentSkillActivation(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	identity, _ := store.ResolveOrCreateAccount(ctx, "default", "cli", "local", "Local")
+	roots := []executionenv.RootBinding{{Path: "/workspace", Role: executionenv.RootRolePrimary, AccessCap: executionenv.RootAccessWrite, Source: executionenv.RootSourceWorkspace}}
+	parentTask, _ := store.CreateTask(ctx, TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, WorkspaceID: "workspace", Title: "target", Channel: "cli"})
+	parent, _ := store.StartRunWithOptions(ctx, parentTask, "cli", "target", StartRunOptions{ExecutionRoots: roots})
+	parentAct, err := store.ActivateSkill(ctx, ActivateSkillInput{
+		IdentityTenantID: identity.TenantID, ControlTenantID: identity.TenantID,
+		PersonID: identity.PersonID, RunID: parent.ID, SkillKey: "deploy-skill",
+		SkillName: "deploy", VersionHash: "v1-hash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.FinishRun(ctx, identity.TenantID, parent.ID, "waiting_user")
+
+	childTask, _ := store.CreateTask(ctx, TaskCreate{TenantID: identity.TenantID, PersonID: identity.PersonID, WorkspaceID: "workspace", Title: "continue", Channel: "cli"})
+	child, _ := store.StartRunWithOptions(ctx, childTask, "cli", "continue", StartRunOptions{ExecutionRoots: roots})
+	if _, err := store.ClaimInteractionContinuation(ctx, identity.TenantID, identity.PersonID, child.ID, parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	inherited, err := store.ActiveSkillActivation(ctx, identity.TenantID, child.ID, "", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inherited == nil || inherited.SkillKey != parentAct.SkillKey || inherited.VersionHash != parentAct.VersionHash || inherited.PrimaryTaskID != parentTask.ID {
+		t.Fatalf("expected child run to inherit parent skill activation (%+v), got %+v", parentAct, inherited)
+	}
+}

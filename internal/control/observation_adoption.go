@@ -89,6 +89,13 @@ func adoptCompletionObservationsTx(ctx context.Context, tx *sql.Tx, tenant, pers
 	for i := range findings {
 		finding := &findings[i]
 		if len(finding.EvidenceRefs) == 0 {
+			if finding.StepID != "" && finding.Result == "met" {
+				if step, exists := steps[finding.StepID]; exists {
+					if allVerRefs := stepAllPassingVerificationRefsTx(ctx, tx, runID, step, mutations, findings, i); len(allVerRefs) > 1 {
+						finding.EvidenceRefs = allVerRefs
+					}
+				}
+			}
 			continue
 		}
 		if len(finding.EvidenceRefs) > 8 {
@@ -108,6 +115,8 @@ func adoptCompletionObservationsTx(ctx context.Context, tx *sql.Tx, tenant, pers
 						} else if kind == "command" || kind == "observation" {
 							nonVerObs++
 						}
+					} else if errors.Is(err, sql.ErrNoRows) {
+						nonVerObs++
 					}
 				}
 				if len(verRefs) > 0 && nonVerObs > 0 {
@@ -131,21 +140,43 @@ func adoptCompletionObservationsTx(ctx context.Context, tx *sql.Tx, tenant, pers
 		if err != nil {
 			return err
 		}
-		var hasVerificationRef bool
-		var keptRefs []string
+		var verRefs []string
+		var missingRefs []string
 		for _, ref := range finding.EvidenceRefs {
 			var cursor int64
 			var kind string
 			err := tx.QueryRowContext(ctx, `SELECT cursor,COALESCE(json_extract(payload_json,'$.evidence.kind'),'') FROM task_events WHERE run_id=? AND type='evidence.recorded' AND json_extract(payload_json,'$.evidence.tool_call_id')=? ORDER BY cursor DESC LIMIT 1`, runID, ref).Scan(&cursor, &kind)
 			if kind == "verification" {
-				hasVerificationRef = true
-				keptRefs = append(keptRefs, ref)
+				verRefs = append(verRefs, ref)
 			} else if errors.Is(err, sql.ErrNoRows) {
-				keptRefs = append(keptRefs, ref)
+				missingRefs = append(missingRefs, ref)
 			}
 		}
-		if (hasVerifyCheck || step.ReusePriorVerification || hasVerificationRef) && len(keptRefs) > 0 {
-			finding.EvidenceRefs = keptRefs
+		if (hasVerifyCheck || step.ReusePriorVerification) && (finding.Result == "not_met" || finding.Result == "unknown") {
+			hasMetStepPeer := false
+			for j, peer := range findings {
+				if j != i && peer.StepID == step.StepID && peer.Result == "met" {
+					hasMetStepPeer = true
+					break
+				}
+			}
+			if hasMetStepPeer {
+				finding.EvidenceRefs = nil
+				continue
+			}
+		}
+		if len(verRefs) > 0 {
+			if finding.Result == "met" {
+				if allVerRefs := stepAllPassingVerificationRefsTx(ctx, tx, runID, step, mutations, findings, i); len(allVerRefs) > len(verRefs) {
+					finding.EvidenceRefs = allVerRefs
+					continue
+				}
+			}
+			finding.EvidenceRefs = verRefs
+			continue
+		}
+		if (hasVerifyCheck || step.ReusePriorVerification) && len(missingRefs) > 0 {
+			finding.EvidenceRefs = missingRefs
 			continue
 		}
 		if hasVerifyCheck || step.ReusePriorVerification {
@@ -156,6 +187,11 @@ func adoptCompletionObservationsTx(ctx context.Context, tx *sql.Tx, tenant, pers
 				}
 			}
 			if len(finding.EvidenceRefs) == 0 {
+				if finding.Result == "met" {
+					if allVerRefs := stepAllPassingVerificationRefsTx(ctx, tx, runID, step, mutations, findings, i); len(allVerRefs) > 1 {
+						finding.EvidenceRefs = allVerRefs
+					}
+				}
 				continue
 			}
 		}
@@ -224,6 +260,11 @@ func adoptCompletionObservationsTx(ctx context.Context, tx *sql.Tx, tenant, pers
 					}
 					if hasMetPeer {
 						finding.EvidenceRefs = nil
+						if finding.Result == "met" {
+							if allVerRefs := stepAllPassingVerificationRefsTx(ctx, tx, runID, step, mutations, findings, i); len(allVerRefs) > 1 {
+								finding.EvidenceRefs = allVerRefs
+							}
+						}
 						continue
 					}
 				}
@@ -303,3 +344,42 @@ func (s *Store) CurrentRunObservationChecks(ctx context.Context, tenant, runID s
 	}
 	return adopted, tx.Commit()
 }
+
+func stepAllPassingVerificationRefsTx(ctx context.Context, tx *sql.Tx, runID string, step RunPlanStep, mutations []verification.Mutation, findings []verification.Assessment, selfIndex int) []string {
+	start, end, err := workUnitEvidenceWindowTx(ctx, tx, runID, step.WorkUnitID)
+	if err != nil {
+		return nil
+	}
+	_, bound, err := workUnitVerificationChecksTx(ctx, tx, runID, start, end, step.StepID)
+	if err != nil || len(bound) == 0 {
+		return nil
+	}
+	latest := verification.Latest(bound)
+	if len(latest) <= 1 || len(latest) > 8 {
+		return nil
+	}
+	refs := make([]string, 0, len(latest))
+	refSet := make(map[string]bool, len(latest))
+	for _, check := range latest {
+		if check.Observation != nil || check.ToolCallID == "" || check.Status != "succeeded" || check.ExitCode != 0 || check.StartedAt < verification.RelevantMutationAt(check, mutations) {
+			return nil
+		}
+		refs = append(refs, check.ToolCallID)
+		refSet[check.ToolCallID] = true
+	}
+	for j, peer := range findings {
+		if j == selfIndex {
+			continue
+		}
+		if peer.StepID == step.StepID && (peer.Result == "not_met" || peer.Result == "unknown") {
+			return nil
+		}
+		for _, r := range peer.EvidenceRefs {
+			if refSet[r] {
+				return nil
+			}
+		}
+	}
+	return refs
+}
+

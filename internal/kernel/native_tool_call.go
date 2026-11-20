@@ -851,7 +851,7 @@ func modelVisibleSkillToolResult(name, raw string) string {
 		"skill_view": {
 			"success": true, "name": true, "description": true, "content": true,
 			"offset_bytes": true, "total_bytes": true, "complete": true, "next_offset_bytes": true,
-			"hint": true, "file": true, "section": true, "linked_files": true,
+			"already_delivered_in_context": true, "hint": true, "file": true, "section": true, "linked_files": true,
 		},
 	}
 	fields, ok := allowed[name]

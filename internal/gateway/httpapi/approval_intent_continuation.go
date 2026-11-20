@@ -7,9 +7,10 @@ import (
 
 	"selfmind/internal/control"
 	"selfmind/internal/executionenv"
-	"selfmind/internal/platform/textutil"
 	"selfmind/internal/tools"
 )
+
+const currentApprovalIntentVersion = 4
 
 type persistedApprovalIntent struct {
 	Version  int                     `json:"version"`
@@ -20,7 +21,7 @@ type persistedApprovalIntent struct {
 // carries attributed human evidence, not a grant, from its exact parent.
 // Historical/missing evidence asks the human instead of inferring permission.
 func (c *RunCoordinator) continuationApprovalIntent(ctx context.Context, identity *control.IdentityContext, run *control.Run, snapshot tools.RunIntentSnapshot) tools.RunIntentSnapshot {
-	return c.continuationApprovalIntentAtDepth(ctx, identity, run, snapshot, 0)
+	return tools.BoundApprovalEvidence(c.continuationApprovalIntentAtDepth(ctx, identity, run, snapshot, 0))
 }
 
 func (c *RunCoordinator) continuationApprovalIntentAtDepth(ctx context.Context, identity *control.IdentityContext, run *control.Run, snapshot tools.RunIntentSnapshot, depth int) tools.RunIntentSnapshot {
@@ -36,33 +37,31 @@ func (c *RunCoordinator) continuationApprovalIntentAtDepth(ctx context.Context, 
 	}
 	var evidence persistedApprovalIntent
 	raw, err := c.srv.Control.RunApprovalIntent(ctx, identity.TenantID, identity.PersonID, run.ResumesRunID)
-	if err != nil || len(raw) == 0 || json.Unmarshal(raw, &evidence) != nil || (evidence.Version < 1 || evidence.Version > 3) || evidence.Snapshot.Source == "" {
+	if err != nil || len(raw) == 0 || json.Unmarshal(raw, &evidence) != nil || (evidence.Version < 1 || evidence.Version > currentApprovalIntentVersion) || evidence.Snapshot.Source == "" {
 		return unavailableContinuationIntent(snapshot)
 	}
 	parent := evidence.Snapshot
 	// A direct claim happens after run.started. Follow the actual owned edge
 	// when its frozen evidence predates that claim; never infer ancestry from
 	// the assistant's prose or a nearby Thread.
-	if evidence.Version == 3 && parentRun.ResumesRunID != "" && parent.AuthorizationParentRunID != parentRun.ResumesRunID {
+	if evidence.Version >= 3 && parentRun.ResumesRunID != "" && parent.AuthorizationParentRunID != parentRun.ResumesRunID {
 		parent = c.continuationApprovalIntentAtDepth(ctx, identity, parentRun, parent, depth+1)
 	}
 	snapshot.AuthorizationParentRunID = parentRun.ID
+	if strings.TrimSpace(snapshot.WorkKey) == "" && strings.TrimSpace(parent.WorkKey) != "" {
+		snapshot.WorkKey = parent.WorkKey
+	}
 	if (strings.TrimSpace(snapshot.GoalSummary) == "" || strings.TrimSpace(snapshot.GoalSummary) == strings.TrimSpace(snapshot.RawUserText)) && strings.TrimSpace(parent.GoalSummary) != "" {
 		snapshot.GoalSummary = parent.GoalSummary
 	}
-	if snapshot.UserAuthored() && strings.TrimSpace(snapshot.PriorAssistantOffer) == "" {
-		if handoff, err := c.srv.Control.RunHandoff(ctx, identity.TenantID, identity.PersonID, parentRun.ID); err == nil && handoff != nil {
-			parts := make([]string, 0, 1+len(handoff.NextSteps))
-			if s := strings.TrimSpace(handoff.Summary); s != "" {
-				parts = append(parts, s)
+	if snapshot.UserAuthored() {
+		if strings.TrimSpace(snapshot.PriorAssistantOffer) == "" {
+			if offer := c.parentRunAssistantOffer(ctx, identity, parentRun.ID); offer != "" {
+				snapshot.PriorAssistantOffer = offer
 			}
-			for _, step := range handoff.NextSteps {
-				if s := strings.TrimSpace(step); s != "" {
-					parts = append(parts, s)
-				}
-			}
-			if offer := strings.Join(parts, "\n"); offer != "" {
-				snapshot.PriorAssistantOffer = textutil.TruncateBytes(tools.RedactSensitive(offer), 1200)
+		} else if finalResp, err := c.srv.Control.RunFinalAssistantResponse(ctx, identity.TenantID, identity.PersonID, parentRun.ID); err == nil && strings.TrimSpace(finalResp) != "" {
+			if offer := c.parentRunAssistantOffer(ctx, identity, parentRun.ID); offer != "" {
+				snapshot.PriorAssistantOffer = offer
 			}
 		}
 	}
@@ -72,7 +71,8 @@ func (c *RunCoordinator) continuationApprovalIntentAtDepth(ctx context.Context, 
 	snapshot.AddedRequirements = append([]string(nil), parent.AddedRequirements...)
 	snapshot.AddedRequirementIDs = append([]string(nil), parent.AddedRequirementIDs...)
 	if parent.UserAuthored() && strings.TrimSpace(parent.RawUserText) != "" {
-		quotation := tools.AuthorizationEvidence{RunID: parentRun.ID, UserText: parent.RawUserText, AcceptedOffer: parent.PriorAssistantOffer}
+		acceptedOffer := parent.PriorAssistantOffer
+		quotation := tools.AuthorizationEvidence{RunID: parentRun.ID, UserText: parent.RawUserText, AcceptedOffer: acceptedOffer}
 		if len(snapshot.AuthorizationEvidence) < tools.MaxAuthorizationEvidence {
 			snapshot.AuthorizationEvidence = append(snapshot.AuthorizationEvidence, quotation)
 		} else {
@@ -80,6 +80,33 @@ func (c *RunCoordinator) continuationApprovalIntentAtDepth(ctx context.Context, 
 		}
 	}
 	return c.intentWithAddedRequirements(ctx, identity, snapshot, run.ID)
+}
+
+func (c *RunCoordinator) parentRunAssistantOffer(ctx context.Context, identity *control.IdentityContext, runID string) string {
+	if c == nil || c.srv == nil || c.srv.Control == nil || identity == nil || strings.TrimSpace(runID) == "" {
+		return ""
+	}
+	var parts []string
+	finalResp, _ := c.srv.Control.RunFinalAssistantResponse(ctx, identity.TenantID, identity.PersonID, runID)
+	finalResp = strings.TrimSpace(finalResp)
+	if finalResp != "" {
+		parts = append(parts, finalResp)
+	}
+	if handoff, err := c.srv.Control.RunHandoff(ctx, identity.TenantID, identity.PersonID, runID); err == nil && handoff != nil {
+		if s := strings.TrimSpace(handoff.Summary); s != "" && !strings.Contains(finalResp, s) {
+			parts = append(parts, s)
+		}
+		for _, step := range handoff.NextSteps {
+			if s := strings.TrimSpace(step); s != "" && !strings.Contains(finalResp, s) {
+				parts = append(parts, s)
+			}
+		}
+	}
+	offer := strings.Join(parts, "\n")
+	if offer == "" {
+		return ""
+	}
+	return tools.RedactSensitive(offer)
 }
 
 func unavailableContinuationIntent(snapshot tools.RunIntentSnapshot) tools.RunIntentSnapshot {

@@ -556,3 +556,32 @@ func TestSnapshotModeAutoReopensPreviouslyAcceptedStepAndPromotesToInProgressWhe
 		t.Fatalf("expected step 0 in VerificationDeferred, got %+v", projected.VerificationDeferred)
 	}
 }
+
+func TestSnapshotModePreservesCarriedStepWhenStepIDIsOmittedAndTextReworded(t *testing.T) {
+	c := newCarryParent(t, carryShape{required: []bool{true, false}, completed: []int{0}, checked: []int{0}, active: 1})
+	child := c.continueRun(t, c.run, true)
+	if got := c.planShape(t, child); got != "C>" {
+		t.Fatalf("expected initial carried shape C>, got [%s]", got)
+	}
+	projected, err := c.store.SyncRunPlan(context.Background(), c.identity.TenantID, child.ID, "complete step 1 without repeating step_id", []RunPlanStepInput{
+		{Step: "Step 0 slightly reworded summary after clarify", Status: "completed"},
+		{Step: "Step 1 finished", Status: "completed"},
+	})
+	if err != nil {
+		t.Fatalf("expected same-length snapshot to preserve carried step 0, got error: %v", err)
+	}
+	if projected.Plan.Steps[0].StepID != c.stepIDs[0] || !projected.Plan.Steps[0].ReusePriorVerification {
+		t.Fatalf("expected step 0 to retain StepID %q and ReusePriorVerification=true, got %+v", c.stepIDs[0], projected.Plan.Steps[0])
+	}
+}
+
+func TestExactContinuationReopensFinalStepWhenWaitingUserParentCompletedAllSteps(t *testing.T) {
+	c := newCarryParent(t, carryShape{required: []bool{true, false, true}, completed: []int{0, 1, 2}, checked: []int{0, 2}, active: -1})
+	if got := c.planShape(t, c.run); got != "CCC" {
+		t.Fatalf("fixture: parent shape [%s]", got)
+	}
+	child := c.continueRun(t, c.run, true)
+	if got := c.planShape(t, child); got != "CC>" {
+		t.Fatalf("expected exact continuation of unfinished parent to reopen final step as in_progress (CC>), got [%s]", got)
+	}
+}

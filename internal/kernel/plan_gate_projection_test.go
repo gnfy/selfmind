@@ -24,9 +24,16 @@ func (b *projectingPlanBackend) Dispatch(name string, args map[string]interface{
 	}
 	raw, _ := args["plan"].([]interface{})
 	accepted := make([]map[string]interface{}, 0, len(raw))
-	for _, item := range raw {
+	for i, item := range raw {
 		requested, _ := item.(map[string]interface{})
-		step := map[string]interface{}{"step": requested["step"], "status": requested["status"]}
+		stepID, _ := requested["step_id"].(string)
+		if strings.TrimSpace(stepID) == "" {
+			stepID = fmt.Sprintf("step-%d", i+1)
+		}
+		step := map[string]interface{}{"step_id": stepID, "step": requested["step"], "status": requested["status"]}
+		if vr, ok := requested["verification_required"].(bool); ok && vr {
+			step["verification_required"] = true
+		}
 		if b.keepOpen && step["status"] == "cancelled" {
 			step["status"], step["cancellation_disposition"] = "pending", "unfinished"
 		}

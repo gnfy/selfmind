@@ -21,7 +21,7 @@ func NewReadFileTool() *ReadFileTool {
 	return &ReadFileTool{
 		BaseTool: BaseTool{
 			name:        "read_file",
-			description: "Read a text file. Use offset (1-based) and limit for a specific window; line_numbers adds source line numbers. A truncated window gives the next offset. Omitted offset and line_numbers preserve plain text output.",
+			description: "Read a text file (use batch_read for multiple independent files). Use offset (1-based) and limit for a specific window; line_numbers adds source line numbers. A truncated window gives the next offset. Omitted offset and line_numbers preserve plain text output.",
 			schema: ToolSchema{
 				Type: "object",
 				Properties: map[string]PropertyDef{

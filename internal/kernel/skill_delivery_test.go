@@ -198,7 +198,7 @@ func TestFrontierFullSkillPreservesOver8KiBBodyAndActivatesSkillViewForLinkedFil
 	}
 }
 
-func TestProviderBoundPreflightAcceptsInTurnSkillSelectReceiptAndCheckpointReplay(t *testing.T) {
+func TestProviderBoundPreflightAcceptsInTurnSkillSelectReceipt(t *testing.T) {
 	delivery := BuildSkillMainDeliveryWithinBudget("## Procedure\nRun release preflight.", 2048, 512)
 	active := &ActiveSkillContext{
 		ActivationID:            "act-child",
@@ -212,21 +212,12 @@ func TestProviderBoundPreflightAcceptsInTurnSkillSelectReceiptAndCheckpointRepla
 	bundle := RuntimeContextBundle{Budget: DefaultRuntimeContextBudget(), ActiveSkill: active}
 	ctx := WithRuntimeContextBundle(context.Background(), bundle)
 
-	// 1. Resumed checkpoint where messages[0] came from parent run (act-parent)
-	// with identical Skill body bytes.
-	parentSkill := *active
-	parentSkill.ActivationID = "act-parent"
-	if err := ensureActiveSkillProviderDelivery(ctx, []llm.Message{
-		{Role: "system", Content: "prefix\n" + parentSkill.Prompt(bundle.Budget.SkillMainBytes)},
-	}); err != nil {
-		t.Fatalf("checkpoint replay with parent activation_id rejected: %v", err)
-	}
-
-	// 2. Resumed checkpoint where Skill was activated in-turn via skill_select
-	// tool result, so messages[0] has [SKILL CANDIDATES] and no <!--SM_SKILL-->.
-	toolReceipt := `{"success":true,"activation_id":"act-parent","name":"cicd-release","delivery_contract":1,"delivery_mode":"` +
-		delivery.Mode + `","delivered_main_bytes":` + strconv.Itoa(delivery.DeliveredBytes) + `,"delivered_main_hash":"` +
-		delivery.DeliveredHash + `","instructions":"## Procedure\nRun release preflight."}`
+	// 1. Skill activated in-turn via skill_select, so messages[0] has
+	// [SKILL CANDIDATES] and no <!--SM_SKILL-->. History keeps only the
+	// model-visible projection of the tool output.
+	toolReceipt := modelVisibleSkillToolResult("skill_select", `{"success":true,"activation_id":"act-parent","name":"cicd-release","delivery_contract_version":1,"delivery_mode":"`+
+		delivery.Mode+`","delivered_main_bytes":`+strconv.Itoa(delivery.DeliveredBytes)+`,"delivered_main_hash":"`+
+		delivery.DeliveredHash+`","instructions":"## Procedure\nRun release preflight."}`)
 	inTurnMessages := []llm.Message{
 		{Role: "system", Content: "prefix\n[SKILL CANDIDATES]\ncicd-release\n[/SKILL CANDIDATES]"},
 		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "call-1", Function: "skill_select"}}},
@@ -236,7 +227,7 @@ func TestProviderBoundPreflightAcceptsInTurnSkillSelectReceiptAndCheckpointRepla
 		t.Fatalf("in-turn skill_select tool receipt rejected on checkpoint resume: %v", err)
 	}
 
-	// 3. Tampered tool receipt must still fail closed.
+	// 2. Tampered tool receipt must still fail closed.
 	tamperedMessages := []llm.Message{
 		inTurnMessages[0],
 		inTurnMessages[1],
@@ -246,7 +237,7 @@ func TestProviderBoundPreflightAcceptsInTurnSkillSelectReceiptAndCheckpointRepla
 		t.Fatal("tampered in-turn skill_select tool receipt was accepted")
 	}
 
-	// 4. If compaction removes the tool message from an in-turn-activated run,
+	// 3. If compaction removes the tool message from an in-turn-activated run,
 	// ensureActiveSkillRetained promotes the active Skill slice into system[0].
 	retained := ensureActiveSkillRetained(ctx, inTurnMessages, []llm.Message{inTurnMessages[0]})
 	if err := ensureActiveSkillProviderDelivery(ctx, retained); err != nil {

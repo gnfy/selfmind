@@ -531,6 +531,23 @@ func (a *Agent) streamChatWithRetry(ctx context.Context, messages []llm.Message,
 	return nil, fmt.Errorf("llm stream chat failed after %d attempts: %w", max, llm.ActionableProviderNetworkError(lastErr))
 }
 
+// ErrActiveSkillDeliveryPreflight marks a request the runtime refused to send
+// because the Active Skill bytes could not be verified. The provider was never
+// called, so the refusal is neither a transport failure nor retryable as one.
+var ErrActiveSkillDeliveryPreflight = errors.New("active Skill delivery preflight refused the provider call")
+
+type activeSkillPreflightError struct{ err error }
+
+func (e *activeSkillPreflightError) Error() string { return e.err.Error() }
+func (e *activeSkillPreflightError) Unwrap() error { return e.err }
+func (e *activeSkillPreflightError) Is(target error) bool {
+	return target == ErrActiveSkillDeliveryPreflight
+}
+
+func activeSkillPreflightErrorf(format string, args ...interface{}) error {
+	return &activeSkillPreflightError{err: fmt.Errorf(format, args...)}
+}
+
 // ensureActiveSkillProviderDelivery is the final provider-bound preflight. It
 // runs after compaction/recovery and compares the entire protected prompt slice
 // against the activation baseline, so a valid pre-compaction receipt cannot
@@ -543,7 +560,7 @@ func ensureActiveSkillProviderDelivery(ctx context.Context, messages []llm.Messa
 	active := bundle.ActiveSkill
 	if err := ValidateSkillMainDeliveryReceipt(active.DeliveryContractVersion, active.DeliveryMode,
 		active.DeliveredMain, active.DeliveredHash, active.DeliveredBytes); err != nil {
-		return fmt.Errorf("active Skill delivery baseline is invalid: %w", err)
+		return activeSkillPreflightErrorf("active Skill delivery baseline is invalid: %w", err)
 	}
 	var system string
 	for _, message := range messages {
@@ -560,33 +577,24 @@ func ensureActiveSkillProviderDelivery(ctx context.Context, messages []llm.Messa
 		if activeSkillDeliveredOrExpiredInToolMessages(messages, active) {
 			return nil
 		}
-		return fmt.Errorf("active Skill protected slice is missing before provider call")
+		return activeSkillPreflightErrorf("active Skill protected slice is missing before provider call")
 	}
 	relEnd := strings.Index(system[start:], activeSkillPromptEnd)
 	if relEnd < 0 {
-		return fmt.Errorf("active Skill protected slice has no closing marker before provider call")
+		return activeSkillPreflightErrorf("active Skill protected slice has no closing marker before provider call")
 	}
 	end := start + relEnd + len(activeSkillPromptEnd)
 	actual := system[start:end] + "\n"
-	if actual != expected && normalizeActiveSkillSliceActivationID(actual, active.ActivationID) != expected {
-		return fmt.Errorf("active Skill protected slice differs from activation baseline before provider call")
+	if actual != expected {
+		return activeSkillPreflightErrorf("active Skill protected slice differs from activation baseline before provider call")
 	}
 	return nil
 }
 
-func normalizeActiveSkillSliceActivationID(slice, targetActivationID string) string {
-	const prefix = activeSkillPromptBegin + "\nactivation_id: "
-	if !strings.HasPrefix(slice, prefix) {
-		return slice
-	}
-	rest := slice[len(prefix):]
-	nl := strings.IndexByte(rest, '\n')
-	if nl < 0 {
-		return slice
-	}
-	return prefix + trimLine(targetActivationID, 64) + rest[nl:]
-}
-
+// activeSkillDeliveredInToolMessages accepts an in-turn skill_select delivery
+// as history holds it: modelVisibleSkillToolResult keeps the instructions but
+// drops the receipt's hash and size, so the bytes are checked against the
+// activation baseline itself.
 func activeSkillDeliveredInToolMessages(messages []llm.Message, active *ActiveSkillContext) bool {
 	if active == nil {
 		return false
@@ -596,14 +604,11 @@ func activeSkillDeliveredInToolMessages(messages []llm.Message, active *ActiveSk
 			continue
 		}
 		var receipt struct {
-			Success            bool   `json:"success"`
-			ContextExpired     bool   `json:"context_expired"`
-			Name               string `json:"name"`
-			DeliveryContract   int    `json:"delivery_contract"`
-			DeliveryMode       string `json:"delivery_mode"`
-			DeliveredMainBytes int    `json:"delivered_main_bytes"`
-			DeliveredMainHash  string `json:"delivered_main_hash"`
-			Instructions       string `json:"instructions"`
+			Success        bool   `json:"success"`
+			ContextExpired bool   `json:"context_expired"`
+			Name           string `json:"name"`
+			DeliveryMode   string `json:"delivery_mode"`
+			Instructions   string `json:"instructions"`
 		}
 		if json.Unmarshal([]byte(messages[i].Content), &receipt) != nil || !receipt.Success {
 			continue
@@ -614,10 +619,8 @@ func activeSkillDeliveredInToolMessages(messages []llm.Message, active *ActiveSk
 		return trimLine(receipt.Name, 64) == trimLine(active.Name, 64) &&
 			receipt.DeliveryMode == active.DeliveryMode &&
 			receipt.Instructions == active.DeliveredMain &&
-			receipt.DeliveredMainHash == active.DeliveredHash &&
-			receipt.DeliveredMainBytes == active.DeliveredBytes &&
 			ValidateSkillMainDeliveryReceipt(active.DeliveryContractVersion, receipt.DeliveryMode,
-				receipt.Instructions, receipt.DeliveredMainHash, receipt.DeliveredMainBytes) == nil
+				receipt.Instructions, active.DeliveredHash, active.DeliveredBytes) == nil
 	}
 	return false
 }
@@ -1131,10 +1134,7 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 	// fallback when no checkpoint exists.
 	if resumeMessages := loopResumeMessagesFromContext(ctx); len(resumeMessages) > 0 {
 		resumed := make([]llm.Message, 0, len(resumeMessages)+2)
-		if _, humanResume := humanWaitResumeFromContext(ctx); (humanResume || exactLoopReplayFromContext(ctx)) &&
-			resumeMessages[0].Role == "system" && strings.TrimSpace(resumeMessages[0].Content) != "" {
-			resumed = append(resumed, resumeMessages[0])
-		} else if len(messages) > 0 && messages[0].Role == "system" {
+		if len(messages) > 0 && messages[0].Role == "system" {
 			resumed = append(resumed, messages[0])
 		}
 		for _, message := range resumeMessages {
@@ -1751,6 +1751,11 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 		streamCh, err := a.streamChatWithRetry(streamCtx, messages, iterationStrategy)
 		if err != nil {
 			streamCancel()
+			if errors.Is(err, ErrActiveSkillDeliveryPreflight) {
+				// Refused before dispatch: no provider call failed, and the same
+				// request would be refused again without streaming.
+				return "", totalUsage, fmt.Errorf("llm chat: %w", err)
+			}
 			emitProviderCallUsage(i, "stream", "failed", streamCallStarted, llm.UsageStats{}, "", err)
 			var providerWait *llm.ProviderWait
 			if errors.As(err, &providerWait) {
@@ -1778,6 +1783,9 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 			}
 			fallbackCallStarted := time.Now()
 			fallbackResp, fallbackErr := a.chatResponseWithRetry(modelCtx, fallbackMessages, iterationStrategy)
+			if errors.Is(fallbackErr, ErrActiveSkillDeliveryPreflight) {
+				return "", totalUsage, fmt.Errorf("llm chat: %w", fallbackErr)
+			}
 			if fallbackErr != nil {
 				emitProviderCallUsage(i, "non_stream", "failed", fallbackCallStarted, llm.UsageStats{}, "", fallbackErr)
 				if errors.As(fallbackErr, &providerWait) {
@@ -1908,6 +1916,9 @@ func (a *Agent) RunConversation(ctx context.Context, tenantID, channel string, i
 						fallbackCtx = modelCtx
 					}
 					fallbackResp, fallbackErr := a.chatResponseWithRetry(fallbackCtx, recoveryMessages, iterationStrategy)
+					if errors.Is(fallbackErr, ErrActiveSkillDeliveryPreflight) {
+						return "", totalUsage, fmt.Errorf("llm chat: %w", fallbackErr)
+					}
 					if fallbackErr != nil {
 						emitProviderCallUsage(i, "non_stream", "failed", fallbackCallStarted, llm.UsageStats{}, "", fallbackErr)
 						var providerWait *llm.ProviderWait

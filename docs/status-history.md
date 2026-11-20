@@ -6,6 +6,37 @@ snapshot. The text is unchanged. Versions, case counts, and schema numbers
 describe the moment each record was written; current state, open gates, and
 priorities live only in `STATUS.md`.
 
+## Answered waits with an inherited Skill (2026-11-20)
+
+In Lite beta.34, about half of the Runs that resumed after a person answered a
+clarification or approval stopped before the model call with "active Skill
+protected slice is missing". The Run inherited its parent's Skill, but an
+uncommitted change replayed the parent's checkpointed system message on human
+and exact resumes. When the parent had selected its Skill in-turn, that message
+had no Skill slice. The tool-message fallback compared receipt hash and size
+fields that the model-visible `skill_select` projection removes, so it never
+matched real history. The refusal was then reported as a provider or transport
+failure and retried without streaming. This tree carried the same code; its
+runtime had no Runs after the beta.34 install, so no failure was observed here.
+
+Resumes now always use the freshly composed system message. The fallback checks
+the projected instructions against the activation's own hash and size, a slice
+rendered for another activation is rejected, and a refusal is a typed
+`ErrActiveSkillDeliveryPreflight`. The gateway records it as
+`blocked/skill_delivery_preflight_failed` without automatic recovery. Shared
+kernel files and tests are byte-identical with Lite.
+
+Validation: new resume, receipt-shape and refusal tests failed before the change
+and pass after it; `go vet ./...` passed. Remaining `go test ./...` failures in
+`internal/tools`, `internal/cliapp` and one `internal/gateway/httpapi` test
+reproduce on an unchanged copy. The recall-expansion test failed once under load
+and passed 10 isolated runs. Kernel race tests pass except the existing
+`TestBatchUsesEarnedBudgetBeforeRefusingItsSibling` race, which also reproduces
+unchanged. `selfcheck --fast` still fails on the existing stale
+`command-reference.zh-CN.md` hash and those test failures. The change is
+committed after a snapshot of the unrelated uncommitted work. It is not
+installed here, and the shared-core lock is unchanged.
+
 ## Exact-continuation progress and finish correction (2026-10-15)
 
 A Run answered an approval ten times and, at every answer, its continuation

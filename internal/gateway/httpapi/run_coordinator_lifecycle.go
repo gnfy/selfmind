@@ -52,6 +52,14 @@ func (c *RunCoordinator) finalizeErroredRun(ctx context.Context, identity *contr
 		outcome.Summary = "The run stopped after execution made no progress within the watchdog window."
 		outcome.NextSteps = []string{"Reply \"continue\" to resume from the durable run history."}
 		outcome.Risks = []string{"An execution step stopped responding and was cancelled by the watchdog."}
+	} else if errors.Is(runErr, kernel.ErrActiveSkillDeliveryPreflight) {
+		// Refused locally before the provider call. Retrying the same request,
+		// automatically or by "continue", meets the same refusal.
+		outcome.Status = "blocked"
+		outcome.CompletionReason = "skill_delivery_preflight_failed"
+		outcome.Resumable = false
+		outcome.Summary = "The active Skill instructions could not be verified, so the model request was not sent."
+		outcome.NextSteps = []string{"Check this Run's tool results before repeating any action, then inspect /skills list and /skills view and submit the work again."}
 	} else if errors.Is(runErr, errRunResultCommit) {
 		outcome.Status = "blocked"
 		outcome.CompletionReason = "finalization_failed"

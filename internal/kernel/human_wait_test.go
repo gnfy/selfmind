@@ -97,24 +97,36 @@ func TestHumanWaitResumedFinishLeavesOnlyFinalAnswer(t *testing.T) {
 	}
 }
 
-func TestHumanWaitResumePreservesCheckpointSystemPromptPrefix(t *testing.T) {
-	provider := &planEscalationProvider{}
-	agent := NewAgent(memory.NewMemoryManager(&mockStorage{}), &budgetClosureBackend{}, provider, "mutated-system-prompt", 4, 1, nil)
+// The checkpoint keeps the ledger, not the rules: configuration, policy and the
+// Active Skill slice may have changed while the person decided, so a resumed
+// turn sends the same system prompt as a fresh turn of the same agent.
+func TestHumanWaitResumeUsesCurrentSystemPrompt(t *testing.T) {
+	const input = "Approved; continue the pending operation."
+	systemOf := func(ctx context.Context) string {
+		t.Helper()
+		provider := &planEscalationProvider{}
+		agent := NewAgent(memory.NewMemoryManager(&mockStorage{}), &budgetClosureBackend{}, provider, "current-system-prompt", 4, 1, nil)
+		if _, _, err := agent.RunConversation(ctx, "test", "cli", input); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.requests) == 0 || len(provider.requests[0].Messages) == 0 || provider.requests[0].Messages[0].Role != "system" {
+			t.Fatal("expected a provider request led by the system prompt")
+		}
+		return provider.requests[0].Messages[0].Content
+	}
 	checkpoint := []llm.Message{
-		{Role: "system", Content: "original-checkpoint-system-prefix-for-kv-cache"},
+		{Role: "system", Content: "checkpointed-system-prompt"},
 		{Role: "user", Content: "deploy service"},
 		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "pending-read", Function: "read_file", Args: `{"path":"target.go"}`}}},
 	}
 	ctx := WithLoopResumeMessages(context.Background(), checkpoint)
 	ctx = WithHumanWaitResume(ctx, HumanWaitResume{ToolCallID: "pending-read"})
-	if _, _, err := agent.RunConversation(ctx, "test", "cli", "Approved; continue the pending operation."); err != nil {
-		t.Fatal(err)
+	resumed := systemOf(ctx)
+	if strings.Contains(resumed, "checkpointed-system-prompt") {
+		t.Fatalf("resume replayed the checkpointed system prompt: %q", resumed)
 	}
-	if len(provider.requests) == 0 || len(provider.requests[0].Messages) == 0 {
-		t.Fatal("expected provider request on human wait resume")
-	}
-	if got := provider.requests[0].Messages[0].Content; got != "original-checkpoint-system-prefix-for-kv-cache" {
-		t.Fatalf("resume system prompt = %q, want original checkpoint prefix preserved", got)
+	if fresh := systemOf(context.Background()); resumed != fresh {
+		t.Fatalf("resume system prompt differs from a fresh turn:\nresumed=%q\nfresh=%q", resumed, fresh)
 	}
 }
 

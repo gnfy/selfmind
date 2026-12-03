@@ -29,6 +29,28 @@ type completionPreconditionError struct{ message string }
 func (e *completionPreconditionError) Error() string              { return e.message }
 func (*completionPreconditionError) CompletionPrecondition() bool { return true }
 
+// planPatchInputError is a Plan change the model corrects by resubmitting
+// different fields. No new observation or state change can make it valid.
+type planPatchInputError struct{ message string }
+
+func (e *planPatchInputError) Error() string      { return e.message }
+func (*planPatchInputError) PlanPatchInput() bool { return true }
+
+// priorReuseClaimProblem names the one field change that makes a reuse claim
+// well-formed, so a single correction suffices. Whether the source observation
+// still holds is judged separately, against stored evidence.
+func priorReuseClaimProblem(step RunPlanStep) string {
+	switch {
+	case !step.VerificationRequired:
+		return "the step does not require verification; omit reuse_prior_verification and reuse_reason"
+	case step.Status != "completed":
+		return fmt.Sprintf("the step is %q; reuse applies only when marking it completed", step.Status)
+	case strings.TrimSpace(step.ReuseReason) == "":
+		return "reuse_reason is required"
+	}
+	return ""
+}
+
 type RunPlanStepInput struct {
 	CancellationDisposition string `json:"cancellation_disposition,omitempty"`
 	CancellationReason      string `json:"cancellation_reason,omitempty"`
@@ -377,8 +399,8 @@ func (s *Store) syncRunPlanTx(ctx context.Context, tx *sql.Tx, tenant, runID, ex
 		if !steps[i].ReusePriorVerification {
 			continue
 		}
-		if steps[i].Status != "completed" || !steps[i].VerificationRequired || strings.TrimSpace(steps[i].ReuseReason) == "" {
-			return RunPlanProjection{}, fmt.Errorf("plan[%d] (%s) can reuse prior verification only for a completed required check with a reason", i, steps[i].StepID)
+		if problem := priorReuseClaimProblem(steps[i]); problem != "" {
+			return RunPlanProjection{}, &planPatchInputError{fmt.Sprintf("plan[%d] (%s) cannot claim reuse_prior_verification: %s", i, steps[i].StepID, problem)}
 		}
 		if err := validatePriorVerificationReuseTx(ctx, tx, tenant, runID, steps[i]); err != nil {
 			if steps[i].ReuseReason == carriedVerificationReason || steps[i].implicitPriorReuse {

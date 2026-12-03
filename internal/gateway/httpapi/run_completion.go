@@ -335,23 +335,36 @@ func (e *completionFailure) ToolRecoveryHint() string {
 	return "Review the accepted Plan and evidence. Correct input without rerunning checks; observe again only when evidence is missing or stale. Resubmit any intended final plan_patch with the corrected finish_run; rejected patches are not saved."
 }
 
+// completionToolError classifies by cause, so context added with %w on the way
+// up cannot turn a correctable refusal into a storage failure. Anything without
+// a correctable cause, including real storage errors, stays a commit failure.
 func completionToolError(err error) error {
-	if input, ok := err.(interface{ CurrentPlanStepIDs() []string }); ok && len(input.CurrentPlanStepIDs()) > 0 {
+	var stale interface{ CurrentPlanStepIDs() []string }
+	if errors.As(err, &stale) && len(stale.CurrentPlanStepIDs()) > 0 {
 		return &completionFailure{error: err, input: true}
 	}
-	if precondition, ok := err.(interface{ PlanCancellationPrecondition() bool }); ok && precondition.PlanCancellationPrecondition() {
+	var patchInput interface{ PlanPatchInput() bool }
+	if errors.As(err, &patchInput) && patchInput.PlanPatchInput() {
 		return &completionFailure{error: err, input: true}
 	}
-	if precondition, ok := err.(interface{ PlanVerificationPrecondition() bool }); ok && precondition.PlanVerificationPrecondition() {
+	var cancellation interface{ PlanCancellationPrecondition() bool }
+	if errors.As(err, &cancellation) && cancellation.PlanCancellationPrecondition() {
+		return &completionFailure{error: err, input: true}
+	}
+	var verification interface{ PlanVerificationPrecondition() bool }
+	if errors.As(err, &verification) && verification.PlanVerificationPrecondition() {
 		return &completionFailure{error: err}
 	}
-	if input, ok := err.(interface{ ConditionAssessmentInput() bool }); ok && input.ConditionAssessmentInput() {
+	var assessment interface{ ConditionAssessmentInput() bool }
+	if errors.As(err, &assessment) && assessment.ConditionAssessmentInput() {
 		return &completionFailure{error: err, input: true}
 	}
-	if changed, ok := err.(interface{ CompletionContextChanged() bool }); ok && changed.CompletionContextChanged() {
+	var changed interface{ CompletionContextChanged() bool }
+	if errors.As(err, &changed) && changed.CompletionContextChanged() {
 		return &completionFailure{error: err, changed: true}
 	}
-	if precondition, ok := err.(interface{ CompletionPrecondition() bool }); ok && precondition.CompletionPrecondition() {
+	var precondition interface{ CompletionPrecondition() bool }
+	if errors.As(err, &precondition) && precondition.CompletionPrecondition() {
 		return &completionFailure{error: err}
 	}
 	return &completionCommitError{err}

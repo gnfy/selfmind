@@ -6,6 +6,40 @@ snapshot. The text is unchanged. Versions, case counts, and schema numbers
 describe the moment each record was written; current state, open gates, and
 priorities live only in `STATUS.md`.
 
+## Correctable finish refusals kept out of storage failures (2026-12-03)
+
+Lite beta.35 ended four Runs between 2026-11-02 and 2026-12-02 as
+`finalization_failed`, telling the person the result was not saved and storage
+needed restoring, although storage had not failed. Each `finish_run` carried a
+`plan_patch` reuse claim the runtime rejected. In three, the source lookup
+returned the typed `completionPreconditionError`; final Plan preparation wrapped
+it with plan context using `%w`, and `completionToolError` asserted interfaces
+directly, so the wrapped cause fell through to the commit-failure default. The
+fourth claimed reuse on a step that does not require verification, and that
+shape check returned an untyped error. Neither reached the documented refusal
+path: uncommitted candidate, intact stored Plan and a correction turn. This tree
+carried the same code.
+
+`completionToolError` now classifies by cause with `errors.As`. Wrapped
+correctable inputs and preconditions stay refusals; wrapped storage errors and
+cancellation keep their meaning. A malformed reuse claim is a typed Plan-patch
+input error naming the one field to change. Runtime files and the new
+message-path test are byte-identical with Lite, and the shared-core lock records
+them.
+
+Validation: the new message-path test, covering both production paths, and the
+wrapped-cause classifier test failed before the change, with both paths ending
+`finalization_failed`, and pass after it. Related finish, approval and evidence
+tests pass, `go vet` passes for the changed packages, and `-race` passes for
+`internal/control` and `internal/gateway/httpapi`. `selfcheck --fast` replays
+all 36 eval cases successfully. It still fails on the existing stale
+`command-reference.zh-CN.md` hash and on `go test ./...` failures in
+`internal/tools` (3) and `internal/cliapp` (3), which reproduce on an unchanged
+copy. `TestHotCompletedRunToolReceiptsInjectedOnSameChannelFreshRootTask` also
+fails intermittently there (2 of 8 runs). Unrecognized completion errors still
+report a storage failure; changing that wording is separate. The change is
+not installed here.
+
 ## Answered waits with an inherited Skill (2026-11-20)
 
 In Lite beta.34, about half of the Runs that resumed after a person answered a
